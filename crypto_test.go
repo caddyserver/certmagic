@@ -242,3 +242,43 @@ func TestLoadFirstUsableCertFindsFailoverCert(t *testing.T) {
 		t.Errorf("Expected the certificate from %s, got one from %s", fallback.IssuerKey(), certRes.issuerKey)
 	}
 }
+
+func TestStandardKeyGeneratorKeyTypes(t *testing.T) {
+	for _, tc := range []struct {
+		keyType KeyType
+		check   func(crypto.PrivateKey) bool
+	}{
+		{"", isECDSACurve(elliptic.P384())},
+		{P256, isECDSACurve(elliptic.P256())},
+		{P384, isECDSACurve(elliptic.P384())},
+		{RSA2048, isRSASize(2048)},
+		{RSA3072, isRSASize(3072)},
+		{RSA4096, isRSASize(4096)},
+		{ED25519, func(k crypto.PrivateKey) bool { _, ok := k.(ed25519.PrivateKey); return ok }},
+	} {
+		key, err := StandardKeyGenerator{KeyType: tc.keyType}.GenerateKey()
+		if err != nil {
+			t.Fatalf("key type %q: generating key: %v", tc.keyType, err)
+		}
+		if !tc.check(key) {
+			t.Errorf("key type %q: got unexpected key %T", tc.keyType, key)
+		}
+	}
+	if DefaultKeyGenerator.KeyType != P384 {
+		t.Errorf("expected default key type %q, got %q", P384, DefaultKeyGenerator.KeyType)
+	}
+}
+
+func isECDSACurve(curve elliptic.Curve) func(crypto.PrivateKey) bool {
+	return func(k crypto.PrivateKey) bool {
+		ecKey, ok := k.(*ecdsa.PrivateKey)
+		return ok && ecKey.Curve == curve
+	}
+}
+
+func isRSASize(bits int) func(crypto.PrivateKey) bool {
+	return func(k crypto.PrivateKey) bool {
+		rsaKey, ok := k.(*rsa.PrivateKey)
+		return ok && rsaKey.N.BitLen() == bits
+	}
+}
