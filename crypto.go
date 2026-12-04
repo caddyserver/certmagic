@@ -363,7 +363,7 @@ var (
 // StandardKeyGenerator is the standard, in-memory key source
 // that uses crypto/rand.
 type StandardKeyGenerator struct {
-	// The type of keys to generate. 
+	// The type of keys to generate.
 	KeyType KeyType
 }
 
@@ -389,7 +389,7 @@ func (kg StandardKeyGenerator) GenerateKey() (crypto.PrivateKey, error) {
 	return nil, fmt.Errorf("unrecognized or unsupported key type: %s", kg.KeyType)
 }
 
-// DefaultKeyGenerator is the default key source. 
+// DefaultKeyGenerator is the default key source.
 var DefaultKeyGenerator = StandardKeyGenerator{KeyType: P384}
 
 // KeyType enumerates the known/supported key types.
