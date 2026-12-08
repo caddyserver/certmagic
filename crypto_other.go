@@ -11,7 +11,7 @@ func maybePQCEncode(key crypto.PrivateKey) ([]byte, string, error) {
 	return nil, "", fmt.Errorf("unsupported key type: %T", key)
 }
 
-func maybePQCDeocde(key crypto.PrivateKey) crypto.Signer {
+func maybePQCDecode(key crypto.PrivateKey) crypto.Signer {
 	return nil
 }
 
