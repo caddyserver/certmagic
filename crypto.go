@@ -373,12 +373,14 @@ func (kg StandardKeyGenerator) GenerateKey() (crypto.PrivateKey, error) {
 	case ED25519:
 		_, priv, err := ed25519.GenerateKey(rand.Reader)
 		return priv, err
-	case "", P256:
+	case P256:
 		return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	case P384:
+	case "", P384:
 		return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	case RSA2048:
 		return rsa.GenerateKey(rand.Reader, 2048)
+	case RSA3072:
+		return rsa.GenerateKey(rand.Reader, 3072)
 	case RSA4096:
 		return rsa.GenerateKey(rand.Reader, 4096)
 	case RSA8192:
@@ -388,7 +390,7 @@ func (kg StandardKeyGenerator) GenerateKey() (crypto.PrivateKey, error) {
 }
 
 // DefaultKeyGenerator is the default key source.
-var DefaultKeyGenerator = StandardKeyGenerator{KeyType: P256}
+var DefaultKeyGenerator = StandardKeyGenerator{KeyType: P384}
 
 // KeyType enumerates the known/supported key types.
 type KeyType string
@@ -399,6 +401,7 @@ const (
 	P256    = KeyType("p256")
 	P384    = KeyType("p384")
 	RSA2048 = KeyType("rsa2048")
+	RSA3072 = KeyType("rsa3072")
 	RSA4096 = KeyType("rsa4096")
 	RSA8192 = KeyType("rsa8192")
 )
