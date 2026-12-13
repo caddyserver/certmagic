@@ -830,7 +830,11 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 				continue
 			}
 
+			handledSiteDirUnderLock := false
 			for _, assetKey := range siteAssets {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if path.Ext(assetKey) != ".crt" {
 					continue
 				}
@@ -849,26 +853,21 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 				}
 
 				if expiredTime := time.Since(expiresAt(cert)); expiredTime >= gracePeriod {
-					logger.Info("certificate expired beyond grace period; cleaning up",
-						zap.String("asset_key", assetKey),
-						zap.Duration("expired_for", expiredTime),
-						zap.Duration("grace_period", gracePeriod))
-					baseName := strings.TrimSuffix(assetKey, ".crt")
-					for _, relatedAsset := range []string{
-						assetKey,
-						baseName + ".key",
-						baseName + ".json",
-					} {
-						logger.Info("deleting asset because resource expired", zap.String("asset_key", relatedAsset))
-						err := storage.Delete(ctx, relatedAsset)
-						if err != nil {
-							logger.Error("could not clean up asset related to expired certificate",
-								zap.String("base_name", baseName),
-								zap.String("related_asset", relatedAsset),
-								zap.Error(err))
-						}
+					locked, err := cleanupExpiredCertAsset(ctx, storage, logger, siteKey, assetKey, cert, expiredTime, gracePeriod)
+					if err != nil {
+						return err
+					}
+					if locked {
+						handledSiteDirUnderLock = true
 					}
 				}
+			}
+
+			// If cleanupExpiredCertAsset already coordinated this site directory under
+			// a TryLocker lock, do not delete siteKey outside the lock; a concurrent
+			// renewal may have acquired the lock and started saving new assets.
+			if handledSiteDirUnderLock {
+				continue
 			}
 
 			// update listing; if folder is empty, delete it
@@ -886,6 +885,150 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 		}
 	}
 	return nil
+}
+
+// certIssueLockKeysForCert returns the unique issuance/renewal lock keys
+// corresponding to the certificate's subjects so storage cleanup can
+// coordinate with concurrent obtain/renew operations.
+func certIssueLockKeysForCert(cert *x509.Certificate) []string {
+	seen := make(map[string]struct{})
+	var lockKeys []string
+	add := func(subject string) {
+		subject = strings.ToLower(strings.TrimSpace(subject))
+		if subject == "" {
+			return
+		}
+		lk := fmt.Sprintf("%s_%s", certIssueLockOp, subject)
+		if _, dup := seen[lk]; dup {
+			return
+		}
+		seen[lk] = struct{}{}
+		lockKeys = append(lockKeys, lk)
+	}
+	for _, dns := range cert.DNSNames {
+		add(dns)
+	}
+	for _, ip := range cert.IPAddresses {
+		add(ip.String())
+	}
+	for _, u := range cert.URIs {
+		add(u.String())
+	}
+	for _, email := range cert.EmailAddresses {
+		add(email)
+	}
+	add(cert.Subject.CommonName)
+	return lockKeys
+}
+
+// cleanupExpiredCertAsset deletes the expired certificate and its related
+// assets. When storage implements TryLocker, it acquires the certificate's
+// issuance/renewal lock(s) non-blockingly, re-verifies expiration under the
+// lock, and deletes the siteKey directory while still holding the lock if it
+// becomes empty. It returns handledUnderLock=true when TryLocker coordination
+// took ownership of siteKey cleanup.
+func cleanupExpiredCertAsset(
+	ctx context.Context,
+	storage Storage,
+	logger *zap.Logger,
+	siteKey string,
+	assetKey string,
+	cert *x509.Certificate,
+	expiredTime time.Duration,
+	gracePeriod time.Duration,
+) (handledUnderLock bool, err error) {
+	_, canTryLock := storage.(TryLocker)
+	if canTryLock {
+		handledUnderLock = true
+		lockKeys := certIssueLockKeysForCert(cert)
+		acquired := make([]string, 0, len(lockKeys))
+		defer func() {
+			for i := len(acquired) - 1; i >= 0; i-- {
+				if unlockErr := releaseLock(ctx, storage, acquired[i]); unlockErr != nil {
+					logger.Error("unable to release lock after expired certificate cleanup",
+						zap.String("lock_key", acquired[i]),
+						zap.Error(unlockErr))
+				}
+			}
+		}()
+
+		for _, lk := range lockKeys {
+			ok, lockErr := tryAcquireLock(ctx, storage, lk)
+			if lockErr != nil {
+				if ctx.Err() != nil || errors.Is(lockErr, context.Canceled) || errors.Is(lockErr, context.DeadlineExceeded) {
+					return handledUnderLock, lockErr
+				}
+				logger.Error("could not check issuance lock before cleaning expired certificate",
+					zap.String("asset_key", assetKey),
+					zap.String("lock_key", lk),
+					zap.Error(lockErr))
+				return handledUnderLock, nil
+			}
+			if !ok {
+				logger.Debug("skipping expired certificate cleanup because issuance lock is held",
+					zap.String("asset_key", assetKey),
+					zap.String("lock_key", lk))
+				return handledUnderLock, nil
+			}
+			acquired = append(acquired, lk)
+		}
+
+		// Re-load and re-verify expiration under the lock in case a concurrent
+		// renewal replaced or removed the certificate before we acquired it.
+		certFile, loadErr := storage.Load(ctx, assetKey)
+		if loadErr != nil {
+			if errors.Is(loadErr, fs.ErrNotExist) {
+				return handledUnderLock, nil
+			}
+			return handledUnderLock, fmt.Errorf("re-loading certificate file %s: %v", assetKey, loadErr)
+		}
+		block, _ := pem.Decode(certFile)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return handledUnderLock, fmt.Errorf("certificate file %s does not contain PEM-encoded certificate", assetKey)
+		}
+		reloadedCert, parseErr := x509.ParseCertificate(block.Bytes)
+		if parseErr != nil {
+			return handledUnderLock, fmt.Errorf("certificate file %s is malformed; error parsing PEM: %v", assetKey, parseErr)
+		}
+		expiredTime = time.Since(expiresAt(reloadedCert))
+		if expiredTime < gracePeriod {
+			logger.Debug("skipping expired certificate cleanup because certificate was renewed",
+				zap.String("asset_key", assetKey))
+			return handledUnderLock, nil
+		}
+	}
+
+	logger.Info("certificate expired beyond grace period; cleaning up",
+		zap.String("asset_key", assetKey),
+		zap.Duration("expired_for", expiredTime),
+		zap.Duration("grace_period", gracePeriod))
+	baseName := strings.TrimSuffix(assetKey, ".crt")
+	for _, relatedAsset := range []string{
+		baseName + ".json",
+		baseName + ".key",
+		assetKey,
+	} {
+		logger.Info("deleting asset because resource expired", zap.String("asset_key", relatedAsset))
+		delErr := storage.Delete(ctx, relatedAsset)
+		if delErr != nil && !errors.Is(delErr, fs.ErrNotExist) {
+			logger.Error("could not clean up asset related to expired certificate",
+				zap.String("base_name", baseName),
+				zap.String("related_asset", relatedAsset),
+				zap.Error(delErr))
+		}
+	}
+
+	if canTryLock {
+		remaining, listErr := storage.List(ctx, siteKey, false)
+		if listErr == nil && len(remaining) == 0 {
+			logger.Info("deleting site folder because key is empty", zap.String("site_key", siteKey))
+			if delErr := storage.Delete(ctx, siteKey); delErr != nil && !errors.Is(delErr, fs.ErrNotExist) {
+				return handledUnderLock, fmt.Errorf("deleting empty site folder %s: %v", siteKey, delErr)
+			}
+		}
+	}
+
+	return handledUnderLock, nil
 }
 
 // forceRenew forcefully renews cert and replaces it in the cache, and returns the new certificate. It is intended
