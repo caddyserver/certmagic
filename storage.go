@@ -16,7 +16,9 @@ package certmagic
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"path"
 	"regexp"
 	"strings"
@@ -193,16 +195,42 @@ type KeyInfo struct {
 	IsTerminal bool // false for directories (keys that act as prefix for other keys)
 }
 
-// storeTx stores all the values or none at all.
+// storeTx stores all the values or none at all. If storing a value fails, the
+// keys written so far are restored to the values they had before, or deleted
+// if they did not exist. An interrupted process restores nothing.
 func storeTx(ctx context.Context, s Storage, all []keyValue) error {
+	previous := make([][]byte, len(all))
+	loadErrs := make([]error, len(all))
 	for i, kv := range all {
+		previous[i], loadErrs[i] = s.Load(ctx, kv.key)
 		err := s.Store(ctx, kv.key, kv.value)
-		if err != nil {
-			for j := i - 1; j >= 0; j-- {
-				s.Delete(ctx, all[j].key)
-			}
-			return err
+		if err == nil {
+			continue
 		}
+
+		// the context may be what failed the write, but the
+		// previous values need to be restored regardless
+		restoreCtx := context.WithoutCancel(ctx)
+		errs := []error{err}
+
+		// include the key that failed, since a storage
+		// can return an error after writing the value
+		for j := i; j >= 0; j-- {
+			var restoreErr error
+			switch {
+			case loadErrs[j] == nil:
+				restoreErr = s.Store(restoreCtx, all[j].key, previous[j])
+			case j == i && !errors.Is(loadErrs[j], fs.ErrNotExist):
+				// there might be a previous value which is still intact
+				continue
+			default:
+				restoreErr = s.Delete(restoreCtx, all[j].key)
+			}
+			if restoreErr != nil {
+				errs = append(errs, fmt.Errorf("restoring %s: %w", all[j].key, restoreErr))
+			}
+		}
+		return errors.Join(errs...)
 	}
 	return nil
 }
