@@ -15,7 +15,12 @@
 package certmagic
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
 	"path"
+	"strings"
 	"testing"
 )
 
@@ -75,4 +80,137 @@ func TestPrefixAndKeyBuilders(t *testing.T) {
 			t.Errorf("Test %d: site meta file: Expected '%s' but got '%s'", i, testcase.metaFile, actual)
 		}
 	}
+}
+
+// failingStorage fails to store the new value of failKey, before or after it is written.
+type failingStorage struct {
+	Storage
+	failKey   string
+	failValue string
+	after     bool
+	onFail    func()
+}
+
+func (s failingStorage) Store(ctx context.Context, key string, value []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if key != s.failKey || string(value) != s.failValue {
+		return s.Storage.Store(ctx, key, value)
+	}
+	if s.after {
+		if err := s.Storage.Store(ctx, key, value); err != nil {
+			return err
+		}
+	}
+	if s.onFail != nil {
+		s.onFail()
+	}
+	return errors.New("injected store failure")
+}
+
+func (s failingStorage) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Storage.Delete(ctx, key)
+}
+
+func TestStoreTxFailureKeepsPreviousValues(t *testing.T) {
+	keys := []string{"site/site.key", "site/site.crt", "site/site.json"}
+
+	for _, existing := range [][]string{keys, nil, keys[:1]} {
+		for _, failKey := range keys {
+			for _, after := range []bool{false, true} {
+				for _, canceled := range []bool{false, true} {
+					name := fmt.Sprintf("existing=%d/fail=%s/after=%t/canceled=%t", len(existing), path.Ext(failKey), after, canceled)
+					t.Run(name, func(t *testing.T) {
+						ctx, cancel := context.WithCancel(context.Background())
+						defer cancel()
+
+						base := &FileStorage{Path: t.TempDir()}
+						want := make(map[string]string)
+						for _, key := range existing {
+							want[key] = "old " + key
+							if err := base.Store(ctx, key, []byte(want[key])); err != nil {
+								t.Fatal(err)
+							}
+						}
+						var all []keyValue
+						for _, key := range keys {
+							all = append(all, keyValue{key: key, value: []byte("new " + key)})
+						}
+
+						storage := failingStorage{Storage: base, failKey: failKey, failValue: "new " + failKey, after: after}
+						if canceled {
+							storage.onFail = cancel
+						}
+						if err := storeTx(ctx, storage, all); err == nil {
+							t.Fatal("expected an error")
+						}
+
+						for _, key := range keys {
+							got, err := base.Load(context.Background(), key)
+							if value, ok := want[key]; ok {
+								if err != nil || string(got) != value {
+									t.Errorf("%s: got %q (error: %v), want %q", key, got, err, value)
+								}
+							} else if !errors.Is(err, fs.ErrNotExist) {
+								t.Errorf("%s: got %q (error: %v), want no value", key, got, err)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// unreadableStorage fails every load with an error other than fs.ErrNotExist.
+type unreadableStorage struct{ Storage }
+
+func (unreadableStorage) Load(context.Context, string) ([]byte, error) {
+	return nil, errors.New("injected load failure")
+}
+
+func TestStoreTxFailureKeepsUnreadableValue(t *testing.T) {
+	ctx := context.Background()
+	base := &FileStorage{Path: t.TempDir()}
+	if err := base.Store(ctx, "key", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	storage := unreadableStorage{failingStorage{Storage: base, failKey: "key", failValue: "new"}}
+	if err := storeTx(ctx, storage, []keyValue{{key: "key", value: []byte("new")}}); err == nil {
+		t.Fatal("expected an error")
+	}
+	if got, err := base.Load(ctx, "key"); err != nil || string(got) != "old" {
+		t.Errorf("got %q (error: %v), want the previous value", got, err)
+	}
+}
+
+func TestStoreTxReportsFailedRestore(t *testing.T) {
+	ctx := context.Background()
+	base := &FileStorage{Path: t.TempDir()}
+	if err := base.Store(ctx, "a", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	errRestore := errors.New("injected restore failure")
+	storage := failingStorage{Storage: restoreFailer{base, errRestore}, failKey: "b", failValue: "new"}
+	err := storeTx(ctx, storage, []keyValue{{key: "a", value: []byte("new")}, {key: "b", value: []byte("new")}})
+	if !errors.Is(err, errRestore) || !strings.Contains(err.Error(), "injected store failure") {
+		t.Errorf("got error %v, want both the store and the restore failure", err)
+	}
+}
+
+// restoreFailer fails to store the value "old".
+type restoreFailer struct {
+	Storage
+	err error
+}
+
+func (s restoreFailer) Store(ctx context.Context, key string, value []byte) error {
+	if string(value) == "old" {
+		return s.err
+	}
+	return s.Storage.Store(ctx, key, value)
 }
