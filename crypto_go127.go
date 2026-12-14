@@ -5,8 +5,6 @@ package certmagic
 import (
 	"crypto"
 	"crypto/mldsa"
-	"crypto/x509"
-	"fmt"
 )
 
 const (
@@ -14,16 +12,6 @@ const (
 	MLDSA65 = KeyType("mldsa65")
 	MLDSA87 = KeyType("mldsa87")
 )
-
-func maybePQCEncode(key crypto.PrivateKey) ([]byte, string, error) {
-	switch key.(type) {
-	case *mldsa.PrivateKey:
-		encoded, err := x509.MarshalPKCS8PrivateKey(key)
-		return encoded, "MLDSA", err
-	}
-
-	return nil, "", fmt.Errorf("unsupported key type: %T", key)
-}
 
 func maybePQCDecode(key crypto.PrivateKey) crypto.Signer {
 	switch key.(type) {
