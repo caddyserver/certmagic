@@ -5,8 +5,6 @@ package certmagic
 import (
 	"crypto"
 	"crypto/mldsa"
-	"crypto/x509"
-	"fmt"
 )
 
 const (
