@@ -613,16 +613,16 @@ func (cfg *Config) renewLockLease(ctx context.Context, storage Storage, lockKey 
 // It DOES NOT load the certificate into the in-memory cache. This method
 // is a no-op if storage already has a certificate for name.
 func (cfg *Config) ObtainCertSync(ctx context.Context, name string) error {
-	return cfg.obtainCert(ctx, name, true)
+	return cfg.obtainCert(ctx, name, false, true)
 }
 
 // ObtainCertAsync is the same as ObtainCertSync(), except it runs in the
 // background; i.e. non-interactively, and with retries if it fails.
 func (cfg *Config) ObtainCertAsync(ctx context.Context, name string) error {
-	return cfg.obtainCert(ctx, name, false)
+	return cfg.obtainCert(ctx, name, true, false)
 }
 
-func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool) error {
+func (cfg *Config) obtainCert(ctx context.Context, name string, retry, interactive bool) error {
 	if len(cfg.Issuers) == 0 {
 		return fmt.Errorf("no issuers configured; impossible to obtain or check for existing certificate in storage")
 	}
@@ -662,6 +662,11 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 	}()
 	log.Info("lock acquired", zap.String("identifier", name))
 
+	return cfg.obtainCertWithLock(ctx, log, name, lockKey, retry, interactive)
+}
+
+func (cfg *Config) obtainCertWithLock(ctx context.Context, log *zap.Logger, name, lockKey string, retry, interactive bool) error {
+	var err error
 	f := func(ctx context.Context) error {
 		// renew lease on the lock if the certificate store supports it
 		attempt, ok := ctx.Value(AttemptsCtxKey).(*int)
@@ -820,10 +825,10 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 		return nil
 	}
 
-	if interactive {
-		err = f(ctx)
-	} else {
+	if retry {
 		err = doWithRetry(ctx, log, f)
+	} else {
+		err = f(ctx)
 	}
 
 	return err
@@ -935,7 +940,7 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 	if !cfg.storageHasCertResourcesAnyIssuer(ctx, name) {
 		log.Info("certificate resources not found in storage for any configured issuer (issuer may have changed); obtaining a new certificate instead of renewing",
 			zap.String("identifier", name))
-		return cfg.obtainCert(ctx, name, interactive)
+		return cfg.obtainCert(ctx, name, retry, interactive)
 	}
 
 	// ensure storage is writeable and readable
@@ -965,6 +970,7 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 	}()
 	log.Info("lock acquired", zap.String("identifier", name))
 
+	var missingInStorage bool
 	f := func(ctx context.Context) error {
 		// renew lease on the certificate store lock if the store implementation supports it;
 		// prevents the lock from being acquired by another process/instance while we're renewing
@@ -980,6 +986,14 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 		// so read storage to see if another instance already renewed this
 		certRes, err := cfg.loadCertResourceAnyIssuer(ctx, name, cfg.groundTruthStorage())
 		if err != nil {
+			// If storage cleanup or another instance deleted the expired
+			// certificate assets after our pre-lock check, stop retrying
+			// renewal and fall back to obtaining a fresh certificate under
+			// the same held lock.
+			if errors.Is(err, fs.ErrNotExist) {
+				missingInStorage = true
+				return ErrNoRetry{err}
+			}
 			return err
 		}
 
@@ -1146,6 +1160,14 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 		err = doWithRetry(ctx, log, f)
 	} else {
 		err = f(ctx)
+	}
+	if missingInStorage {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		log.Info("certificate resources not found in storage while renewing (may have been cleaned up); obtaining a new certificate instead",
+			zap.String("identifier", name))
+		return cfg.obtainCertWithLock(ctx, cfg.Logger.Named("obtain"), name, lockKey, retry, interactive)
 	}
 
 	return err
