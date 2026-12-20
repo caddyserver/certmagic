@@ -17,8 +17,14 @@ package certmagic
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"os"
 	"reflect"
 	"testing"
@@ -156,21 +162,36 @@ func mustJSON(val any) []byte {
 	return result
 }
 
-// fakeIssuer is a minimal Issuer implementation for tests. It records whether
-// it was asked to issue a certificate and returns a canned certificate so that
-// obtain/renew flows can complete without contacting a real CA. The obtain and
-// renew code paths do not parse the returned certificate, so placeholder PEM
-// contents are sufficient (matching the convention used elsewhere in this file).
+// fakeIssuer signs the requested key locally, without contacting a CA.
 type fakeIssuer struct {
-	key     string
-	certPEM []byte
-	issued  bool
+	key        string
+	certPEM    []byte
+	issueCalls int
 }
 
 func (f *fakeIssuer) IssuerKey() string { return f.key }
 
-func (f *fakeIssuer) Issue(_ context.Context, _ *x509.CertificateRequest) (*IssuedCertificate, error) {
-	f.issued = true
+func (f *fakeIssuer) Issue(_ context.Context, csr *x509.CertificateRequest) (*IssuedCertificate, error) {
+	f.issueCalls++
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	parent := &x509.Certificate{Subject: pkix.Name{CommonName: "Test CA"}}
+	leaf := &x509.Certificate{
+		SerialNumber:   big.NewInt(1),
+		NotBefore:      time.Now().Add(-time.Hour),
+		NotAfter:       time.Now().Add(90 * 24 * time.Hour),
+		DNSNames:       csr.DNSNames,
+		IPAddresses:    csr.IPAddresses,
+		EmailAddresses: csr.EmailAddresses,
+		URIs:           csr.URIs,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, parent, csr.PublicKey, signer)
+	if err != nil {
+		return nil, err
+	}
+	f.certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	return &IssuedCertificate{Certificate: f.certPEM}, nil
 }
 
@@ -191,7 +212,7 @@ func TestRenewCertObtainsWhenIssuerChanged(t *testing.T) {
 	defer os.RemoveAll(storageDir)
 
 	oldIssuer := &fakeIssuer{key: "old-issuer"}
-	newIssuer := &fakeIssuer{key: "new-issuer", certPEM: []byte("new issuer certificate")}
+	newIssuer := &fakeIssuer{key: "new-issuer"}
 
 	// Seed storage with the existing certificate resource under the OLD issuer's
 	// key only -- exactly the on-disk state after the issuer is changed.
@@ -231,7 +252,7 @@ func TestRenewCertObtainsWhenIssuerChanged(t *testing.T) {
 		t.Fatalf("RenewCertSync after issuer change should obtain a new certificate, got error: %v", err)
 	}
 
-	if !newIssuer.issued {
+	if newIssuer.issueCalls == 0 {
 		t.Error("expected the new issuer to issue a certificate (obtain fallback), but Issue was never called")
 	}
 	if !cfg.storageHasCertResources(ctx, newIssuer, domain) {
