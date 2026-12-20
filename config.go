@@ -420,43 +420,46 @@ func (cfg *Config) ManageAsync(ctx context.Context, domainNames []string) error 
 	return cfg.manageAll(ctx, domainNames, true)
 }
 
-// ExpectNames announces that a Manage call for names is expected to
-// follow, so that TLS handshakes for those names wait for the
-// upcoming load instead of failing while it has not started yet.
-//
-// ExpectNames only makes handshakes wait; it never loads or obtains
-// certificates itself, and it does not change which names are
-// managed. It is intended to be called before listeners start
-// serving, with the actual Manage call following: servers such as
-// Caddy start serving before they call Manage, and with socket
-// activation handshakes can already be queued in that gap, before
-// Manage has registered any load to wait for. Announcing the names
-// first closes that gap, because the later Manage call adopts the
-// announcement and handshakes keep waiting on it until the load
-// finishes.
-//
-// ExpectNames is idempotent, and a no-op for names that are already
-// expected or already loading. If cfg is configured for on-demand
-// TLS, it is a no-op entirely, because Manage defers on-demand names
-// to handshakes and no load is coming for them.
-//
-// If the expected Manage call never comes, handshakes for the name
-// wait at most one bounded interval (see waitForManagedLoad) and
-// then fall through to the usual handshake logic; the announcement
-// itself is kept, without expiry, so that a Manage call that arrives
-// later still adopts it. Callers should therefore only announce
-// names they are about to manage.
+// ExpectNames announces names that ManageAsync or ManageSync will load
+// shortly. Call it before serving connections if management starts after
+// the listeners. Only announce names that will actually be managed.
+// On-demand names are ignored. Announcements that management does not
+// adopt expire after 30 seconds, for example after an aborted reload.
 func (cfg *Config) ExpectNames(names []string) {
-	if cfg.OnDemand != nil || cfg.certCache == nil {
+	cache := cfg.certCache
+	if cfg.OnDemand != nil || cache == nil {
 		return
 	}
+	cache.managedLoadsMu.Lock()
+	defer cache.managedLoadsMu.Unlock()
+	if cache.managedLoads == nil {
+		cache.managedLoads = make(map[string]*managedLoad)
+	}
+	pending := make(map[string]*managedLoad)
 	for _, name := range names {
 		name = normalizedName(name)
-		if name == "" {
+		if name == "" || cache.managedLoads[name] != nil {
 			continue
 		}
-		cfg.certCache.expectManagedLoad(name)
+		entry := &managedLoad{done: make(chan struct{})}
+		cache.managedLoads[name] = entry
+		pending[name] = entry
 	}
+	if len(pending) == 0 {
+		return
+	}
+	// One timer per batch. Never expire a load that has started or
+	// a replacement announcement for the same name.
+	time.AfterFunc(managedLoadWaitTimeout, func() {
+		cache.managedLoadsMu.Lock()
+		defer cache.managedLoadsMu.Unlock()
+		for name, entry := range pending {
+			if cache.managedLoads[name] == entry && entry.loads == 0 {
+				delete(cache.managedLoads, name)
+				close(entry.done)
+			}
+		}
+	})
 }
 
 // ClientCredentials returns a list of TLS client certificate chains for the given identifiers.

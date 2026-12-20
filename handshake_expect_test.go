@@ -16,8 +16,10 @@ package certmagic
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -25,7 +27,7 @@ import (
 // the case the original #8431 fix did not cover: Caddy starts serving
 // before it calls Manage, so a handshake can arrive before ManageAsync
 // has registered any load to wait for. ExpectNames is called first
-// (as Caddy now does before starting its listeners), the handshake
+// (before starting the listeners), the handshake
 // starts before any Manage call, and only then does ManageAsync run.
 // The handshake must wait for that load and be served the certificate.
 func TestGetCertificateExpectsNamesBeforeManage(t *testing.T) {
@@ -106,154 +108,130 @@ func TestGetCertificateExpectsNamesBeforeManage(t *testing.T) {
 	}
 }
 
-// TestGetCertificateExpectationNeverFulfilled verifies that a
-// handshake for a name that was announced with ExpectNames but never
-// managed does not hang: it waits at most the (shortened) wait budget
-// and then falls through to the usual "no certificate available"
-// error.
-func TestGetCertificateExpectationNeverFulfilled(t *testing.T) {
-	oldTimeout := managedLoadWaitTimeout
-	managedLoadWaitTimeout = 300 * time.Millisecond
-	defer func() { managedLoadWaitTimeout = oldTimeout }()
-
-	cfg, _ := managedLoadTestConfig(&FileStorage{Path: t.TempDir()})
-	cfg.ExpectNames([]string{"example.test"})
-
-	hello := &tls.ClientHelloInfo{ServerName: "example.test", Conn: testConn{}}
-	start := time.Now()
-	_, err := cfg.GetCertificate(hello)
-	elapsed := time.Since(start)
-	if err == nil || !strings.Contains(err.Error(), "no certificate available") {
-		t.Fatalf("expected 'no certificate available' error for a name that was never managed, got: %v", err)
-	}
-	if elapsed < 250*time.Millisecond {
-		t.Errorf("handshake returned after %v; it should have waited out the %v budget for the expected load first", elapsed, managedLoadWaitTimeout)
-	}
-	if elapsed > 10*time.Second {
-		t.Errorf("handshake took %v for a name that was never managed; it must not hang", elapsed)
+// Both candidates are pending when the handshake starts. The first
+// usable certificate must unblock it, regardless of which one loads.
+func TestManagedLoadFirstMatch(t *testing.T) {
+	const name, wildcard = "s1.example.test", "*.example.test"
+	for _, tc := range []struct {
+		name, success, failed string
+	}{
+		{"exact first", name, ""},
+		{"wildcard first", wildcard, ""},
+		{"failed exact then wildcard", wildcard, name},
+		{"failed wildcard then exact", name, wildcard},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg, issuer := managedLoadTestConfig(nil)
+				res := testIssuedCertResource(t, issuer, tc.success, time.Now().Add(-time.Hour))
+				cert, err := makeCertificate(res.CertificatePEM, res.PrivateKeyPEM)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.ExpectNames([]string{name, wildcard})
+				if tc.failed != "" {
+					time.AfterFunc(500*time.Millisecond, cfg.beginManagedLoad(tc.failed))
+				}
+				start := time.Now()
+				go func() {
+					time.Sleep(time.Second)
+					end := cfg.beginManagedLoad(tc.success)
+					cfg.certCache.cacheCertificate(cert)
+					end()
+				}()
+				got, err := cfg.GetCertificate(&tls.ClientHelloInfo{ServerName: name, Conn: testConn{}})
+				if err != nil || got == nil || got.Leaf == nil || !got.Leaf.Equal(cert.Leaf) {
+					t.Fatalf("expected %s certificate, got error %v", tc.success, err)
+				}
+				if elapsed := time.Since(start); elapsed != time.Second {
+					t.Fatalf("waited %v for %s", elapsed, tc.success)
+				}
+			})
+		})
 	}
 }
 
-// TestManagedLoadOverlappingLoads verifies that overlapping loads for
-// the same name are reference-counted: a waiter must not wake when
-// the first load finishes, only when the last one does, and ending a
-// load twice must not count twice.
+func TestManagedLoadSingleBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const name = "s1.example.test"
+		cfg, _ := managedLoadTestConfig(nil)
+		end := cfg.beginManagedLoad(name)
+		endWildcard := cfg.beginManagedLoad("*.example.test")
+		defer endWildcard()
+		// The exact lookup fails halfway through the budget.
+		time.AfterFunc(managedLoadWaitTimeout/2, end)
+		start := time.Now()
+		_, err := cfg.GetCertificate(&tls.ClientHelloInfo{ServerName: name, Conn: testConn{}})
+		if err == nil || !strings.Contains(err.Error(), "no certificate available") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != managedLoadWaitTimeout {
+			t.Fatalf("waited %v, want one budget", elapsed)
+		}
+	})
+}
+
+func TestManagedLoadCancellation(t *testing.T) {
+	cfg, _ := managedLoadTestConfig(nil)
+	const name = "s1.example.test"
+	end := cfg.beginManagedLoad(name)
+	defer end()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := cfg.getCertDuringHandshake(ctx, &tls.ClientHelloInfo{ServerName: name, Conn: testConn{}}, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context cancellation", err)
+	}
+}
+
 func TestManagedLoadOverlappingLoads(t *testing.T) {
-	c := &Cache{
-		cache:      make(map[string]Certificate),
-		cacheIndex: make(map[string][]string),
-		logger:     defaultTestLogger,
-	}
-	cfg := &Config{Logger: defaultTestLogger, certCache: c}
-
-	end1 := cfg.beginManagedLoad("example.test")
-	end2 := cfg.beginManagedLoad("example.test")
-
-	waitedChan := make(chan bool, 1)
-	go func() {
-		waited, err := cfg.waitForManagedLoad(context.Background(), "example.test")
-		if err != nil {
-			t.Errorf("waitForManagedLoad: %v", err)
-		}
-		waitedChan <- waited
-	}()
-
-	// let the waiter snapshot the registry and block on the channel
-	time.Sleep(50 * time.Millisecond)
-
+	cfg, _ := managedLoadTestConfig(nil)
+	const name = "example.test"
+	end1 := cfg.beginManagedLoad(name)
+	end2 := cfg.beginManagedLoad(name)
+	done, _ := cfg.certCache.managedLoadChans(name)
 	end1()
-	end1() // idempotent: must not count as the second load finishing
-
-	// the waiter must still be waiting for the second load
-	time.Sleep(150 * time.Millisecond)
+	end1()
 	select {
-	case <-waitedChan:
-		t.Fatal("waiter woke after only the first of two overlapping loads finished")
+	case <-done:
+		t.Fatal("first completion released both loads")
 	default:
 	}
-
 	end2()
-
 	select {
-	case waited := <-waitedChan:
-		if !waited {
-			t.Error("expected waitForManagedLoad to report that it waited")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("waiter did not wake after the last overlapping load finished")
-	}
-}
-
-// TestWaitForManagedLoadSingleBudget verifies that the exact name and
-// its wildcard variant share one wait budget: with both entries
-// pending forever, the total wait is about one budget, not two.
-func TestWaitForManagedLoadSingleBudget(t *testing.T) {
-	oldTimeout := managedLoadWaitTimeout
-	managedLoadWaitTimeout = 300 * time.Millisecond
-	defer func() { managedLoadWaitTimeout = oldTimeout }()
-
-	c := &Cache{
-		cache:      make(map[string]Certificate),
-		cacheIndex: make(map[string][]string),
-		logger:     defaultTestLogger,
-	}
-	cfg := &Config{Logger: defaultTestLogger, certCache: c}
-	cfg.ExpectNames([]string{"s1.example.test", "*.example.test"})
-
-	start := time.Now()
-	waited, err := cfg.waitForManagedLoad(context.Background(), "s1.example.test")
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("waitForManagedLoad: %v", err)
-	}
-	if !waited {
-		t.Fatal("expected waitForManagedLoad to report that it waited")
-	}
-	if elapsed < 250*time.Millisecond {
-		t.Errorf("waited only %v; expected about one budget (%v)", elapsed, managedLoadWaitTimeout)
-	}
-	if elapsed > 450*time.Millisecond {
-		t.Errorf("waited %v; exact and wildcard candidates must share one budget (%v), not one budget each", elapsed, managedLoadWaitTimeout)
-	}
-}
-
-// TestExpectNamesIdempotentAndAdopted verifies that ExpectNames keeps
-// a single entry per name, and that a later load adopts that entry's
-// channel instead of replacing it, so early waiters are woken by the
-// load they were waiting for.
-func TestExpectNamesIdempotentAndAdopted(t *testing.T) {
-	c := &Cache{
-		cache:      make(map[string]Certificate),
-		cacheIndex: make(map[string][]string),
-		logger:     defaultTestLogger,
-	}
-	cfg := &Config{Logger: defaultTestLogger, certCache: c}
-
-	cfg.ExpectNames([]string{"example.test"})
-	before := c.managedLoadChans([]string{"example.test"})
-	if len(before) != 1 {
-		t.Fatalf("expected 1 wait channel after ExpectNames, got %d", len(before))
-	}
-
-	cfg.ExpectNames([]string{"example.test"})
-	after := c.managedLoadChans([]string{"example.test"})
-	if len(after) != 1 || after[0] != before[0] {
-		t.Fatal("second ExpectNames call must be a no-op keeping the same channel")
-	}
-
-	end := cfg.beginManagedLoad("example.test")
-	adopted := c.managedLoadChans([]string{"example.test"})
-	if len(adopted) != 1 || adopted[0] != before[0] {
-		t.Fatal("beginManagedLoad must adopt the expected entry's channel, not replace it")
-	}
-
-	end()
-	if chans := c.managedLoadChans([]string{"example.test"}); len(chans) != 0 {
-		t.Fatalf("expected the entry to be removed once the adopted load finished, got %d channels", len(chans))
-	}
-	select {
-	case <-before[0]:
+	case <-done:
 	default:
-		t.Fatal("expected the adopted entry's channel to be closed when the load finished")
+		t.Fatal("last completion did not release waiters")
 	}
+}
+
+func TestExpectNamesExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, _ := managedLoadTestConfig(nil)
+		const stale, active = "stale.test", "active.test"
+		cfg.ExpectNames([]string{stale, active})
+		old, _ := cfg.certCache.managedLoadChans(stale)
+		before, _ := cfg.certCache.managedLoadChans(active)
+		cfg.ExpectNames([]string{active})
+		end := cfg.beginManagedLoad(active)
+		time.Sleep(managedLoadWaitTimeout)
+		synctest.Wait()
+		select {
+		case <-old:
+		default:
+			t.Fatal("abandoned announcement did not release waiters")
+		}
+		if ch, _ := cfg.certCache.managedLoadChans(stale); ch != nil {
+			t.Fatal("abandoned announcement retained")
+		}
+		if ch, _ := cfg.certCache.managedLoadChans(active); ch == nil || ch != before {
+			t.Fatal("active load was removed or replaced")
+		}
+		end()
+		select {
+		case <-before:
+		default:
+			t.Fatal("adopted announcement did not release waiters")
+		}
+	})
 }
