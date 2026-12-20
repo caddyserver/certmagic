@@ -248,8 +248,8 @@ type Config struct {
 // by NewDefault() are based on the values of the fields of
 // Default at the time it is called.
 //
-// This is the only way to get a config that uses the
-// default certificate cache.
+// The default cache is private. To use [Cache.RemoveManaged],
+// create a cache with [NewCache] and pass it to [New].
 func NewDefault() *Config {
 	defaultCacheMu.Lock()
 	if defaultCache == nil {
