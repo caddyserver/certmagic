@@ -189,39 +189,30 @@ func (iss *ACMEIssuer) newACMEClient(useTestCA bool) (*acmez.Client, error) {
 	// exclusive of other ones because it is usually only used
 	// in situations where the default challenges would fail)
 	if iss.DNS01Solver == nil {
-		// Keep challenge storage under the configured issuer key even when a retry after failure
-		// temporary switches to TestCA, so other instances can find it using IssuerKey().
-
-		// enable HTTP-01 challenge
 		if !iss.DisableHTTPChallenge {
-			var solver acmez.Solver = &httpSolver{
+			client.ChallengeSolvers[acme.ChallengeTypeHTTP01] = &httpSolver{
 				handler: iss.HTTPChallengeHandler(http.NewServeMux()),
 				address: net.JoinHostPort(iss.ListenHost, strconv.Itoa(iss.getHTTPPort())),
 			}
-			if !iss.DisableDistributedSolvers {
-				solver = distributedSolver{
-					storage:                iss.config.Storage,
-					storageKeyIssuerPrefix: storageKeyACMECAPrefix(iss.IssuerKey()),
-					solver:                 solver,
-				}
-			}
-			client.ChallengeSolvers[acme.ChallengeTypeHTTP01] = solver
 		}
-
-		// enable TLS-ALPN-01 challenge
 		if !iss.DisableTLSALPNChallenge {
-			var solver acmez.Solver = &tlsALPNSolver{
+			client.ChallengeSolvers[acme.ChallengeTypeTLSALPN01] = &tlsALPNSolver{
 				config:  iss.config,
 				address: net.JoinHostPort(iss.ListenHost, strconv.Itoa(iss.getTLSALPNPort())),
 			}
-			if !iss.DisableDistributedSolvers {
-				solver = distributedSolver{
+		}
+
+		if !iss.DisableDistributedSolvers {
+			// Peers look up challenges by the configured issuer key, even
+			// when a retry temporarily uses the staging directory (#411).
+			prefix := storageKeyACMECAPrefix(iss.IssuerKey())
+			for typ, solver := range client.ChallengeSolvers {
+				client.ChallengeSolvers[typ] = distributedSolver{
 					storage:                iss.config.Storage,
-					storageKeyIssuerPrefix: storageKeyACMECAPrefix(iss.IssuerKey()),
+					storageKeyIssuerPrefix: prefix,
 					solver:                 solver,
 				}
 			}
-			client.ChallengeSolvers[acme.ChallengeTypeTLSALPN01] = solver
 		}
 	} else {
 		// use DNS challenge exclusively
