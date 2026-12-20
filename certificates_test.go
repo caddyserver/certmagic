@@ -18,9 +18,101 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/mholt/acmez/v3/acme"
 )
+
+func TestCertificateNeedsRenewalConcurrentCacheOptions(t *testing.T) {
+	certCache := &Cache{logger: defaultTestLogger}
+	cacheOptions := CacheOptions{
+		GetConfigForCert:   func(Certificate) (*Config, error) { return nil, nil },
+		RenewCheckInterval: time.Minute,
+	}
+	certCache.SetOptions(cacheOptions)
+
+	now := time.Now()
+	cert := Certificate{Certificate: tls.Certificate{Leaf: &x509.Certificate{
+		NotBefore: now.Add(-24 * time.Hour),
+		NotAfter:  now.Add(24 * time.Hour),
+	}}}
+	cfg := &Config{
+		certCache:  certCache,
+		DisableARI: true,
+		Logger:     defaultTestLogger,
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 10_000; i++ {
+			cacheOptions.RenewCheckInterval = time.Duration(i%2+1) * time.Minute
+			certCache.SetOptions(cacheOptions)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 10_000; i++ {
+			cert.NeedsRenewal(cfg)
+		}
+	}()
+	close(start)
+	wg.Wait()
+}
+
+func TestCertNeedsRenewalARIWindowWithoutSelectedTime(t *testing.T) {
+	certCache := &Cache{logger: defaultTestLogger}
+	certCache.SetOptions(CacheOptions{
+		GetConfigForCert:   func(Certificate) (*Config, error) { return nil, nil },
+		RenewCheckInterval: time.Hour,
+	})
+	cfg := &Config{
+		certCache:          certCache,
+		RenewalWindowRatio: DefaultRenewalWindowRatio,
+		Logger:             defaultTestLogger,
+	}
+
+	now := time.Now()
+	leaf := &x509.Certificate{
+		NotBefore: now.Add(-24 * time.Hour),
+		NotAfter:  now.Add(89 * 24 * time.Hour),
+	}
+
+	for _, tc := range []struct {
+		desc        string
+		windowStart time.Time
+		windowEnd   time.Time
+		expect      bool
+	}{
+		{
+			desc:        "window in the future",
+			windowStart: now.Add(50 * 24 * time.Hour),
+			windowEnd:   now.Add(52 * 24 * time.Hour),
+			expect:      false,
+		},
+		{
+			desc:        "window in the past",
+			windowStart: now.Add(-2 * 24 * time.Hour),
+			windowEnd:   now.Add(-24 * time.Hour),
+			expect:      true,
+		},
+	} {
+		// a window exists but no time has been selected within it
+		var ari acme.RenewalInfo
+		ari.SuggestedWindow.Start = tc.windowStart
+		ari.SuggestedWindow.End = tc.windowEnd
+
+		if actual := cfg.certNeedsRenewal(leaf, ari, false); actual != tc.expect {
+			t.Errorf("%s: expected needs renewal to be %t, got %t", tc.desc, tc.expect, actual)
+		}
+	}
+}
 
 func TestUnexportedGetCertificate(t *testing.T) {
 	certCache := &Cache{cache: make(map[string]Certificate), cacheIndex: make(map[string][]string), logger: defaultTestLogger}
@@ -189,6 +281,37 @@ func TestSubjectQualifiesForPublicCert(t *testing.T) {
 	}
 }
 
+func TestHostOnly(t *testing.T) {
+	for i, test := range []struct {
+		input  string
+		expect string
+	}{
+		// hostname without port
+		{"example.com", "example.com"},
+		// hostname with port
+		{"example.com:443", "example.com"},
+		// IPv4 without port
+		{"1.2.3.4", "1.2.3.4"},
+		// IPv4 with port
+		{"1.2.3.4:80", "1.2.3.4"},
+		// IPv6 without port and without brackets
+		{"::1", "::1"},
+		// IPv6 with port (brackets required by RFC 7230)
+		{"[::1]:80", "::1"},
+		// IPv6 without port but with brackets (Go's HTTP server format for host-only)
+		{"[::1]", "::1"},
+		// full IPv6 without port but with brackets
+		{"[2001:db8::1]", "2001:db8::1"},
+		// full IPv6 with port
+		{"[2001:db8::1]:8080", "2001:db8::1"},
+	} {
+		actual := hostOnly(test.input)
+		if actual != test.expect {
+			t.Errorf("Test %d: hostOnly(%q) = %q, want %q", i, test.input, actual, test.expect)
+		}
+	}
+}
+
 func TestMatchWildcard(t *testing.T) {
 	for i, test := range []struct {
 		subject, wildcard string
@@ -217,6 +340,10 @@ func TestMatchWildcard(t *testing.T) {
 		{"1.2.3.4.5.6", "*.*.*.*.*.*", true},
 		{"0.1.2.3.4.5.6", "*.*.*.*.*.*", false},
 		{"1.2.3.4", "1.2.3.*", false}, // https://tools.ietf.org/html/rfc2818#section-3.1
+		// Bracketed IPv6 subjects (from HTTP Host headers) must match bare IPv6 wildcards.
+		{"[::1]", "::1", true},
+		{"[2001:db8::1]", "2001:db8::1", true},
+		{"[::1]", "::2", false},
 	} {
 		actual := MatchWildcard(test.subject, test.wildcard)
 		if actual != test.expect {

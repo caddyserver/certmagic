@@ -104,67 +104,70 @@ func (certCache *Cache) RenewManagedCertificates(ctx context.Context) error {
 	// write locks may be obtained during the actual operations.
 	var renewQueue, reloadQueue, deleteQueue, ariQueue certList
 
-	certCache.mu.RLock()
-	for certKey, cert := range certCache.cache {
-		if !cert.managed {
-			continue
-		}
-
-		// the list of names on this cert should never be empty... programmer error?
-		if len(cert.Names) == 0 {
-			log.Warn("certificate has no names; removing from cache", zap.String("cert_key", certKey))
-			deleteQueue = append(deleteQueue, cert)
-			continue
-		}
-
-		// get the config associated with this certificate
-		cfg, err := certCache.getConfig(cert)
-		if err != nil {
-			log.Error("unable to get configuration to manage certificate; unable to renew",
-				zap.Strings("identifiers", cert.Names),
-				zap.Error(err))
-			continue
-		}
-		if cfg.OnDemand != nil {
-			continue
-		}
-
-		// ACME-specific: see if if ACME Renewal Info (ARI) window needs refreshing
-		if !cfg.DisableARI && cert.ari.NeedsRefresh() {
-			configs[cert.hash] = cfg
-			ariQueue = append(ariQueue, cert)
-		}
-
-		// if time is up or expires soon, we need to try to renew it
-		if cert.NeedsRenewal(cfg) {
-			configs[cert.hash] = cfg
-
-			// see if the certificate in storage has already been renewed, possibly by another
-			// instance that didn't coordinate with this one; if so, just load it (this
-			// might happen if another instance already renewed it - kinda sloppy but checking disk
-			// first is a simple way to possibly drastically reduce rate limit problems)
-			storedCertNeedsRenew, err := cfg.managedCertInStorageNeedsRenewal(ctx, cert)
-			if err != nil {
-				// hmm, weird, but not a big deal, maybe it was deleted or something
-				log.Warn("error while checking if stored certificate is also expiring soon",
-					zap.Strings("identifiers", cert.Names),
-					zap.Error(err))
-			} else if !storedCertNeedsRenew {
-				// if the certificate does NOT need renewal and there was no error, then we
-				// are good to just reload the certificate from storage instead of repeating
-				// a likely-unnecessary renewal procedure
-				reloadQueue = append(reloadQueue, cert)
+	// scan under a read lock that is always released, even if a config callback panics
+	func() {
+		certCache.mu.RLock()
+		defer certCache.mu.RUnlock()
+		for certKey, cert := range certCache.cache {
+			if !cert.managed {
 				continue
 			}
 
-			// the certificate in storage has not been renewed yet, so we will do it
-			// NOTE: It is super-important to note that the TLS-ALPN challenge requires
-			// a write lock on the cache in order to complete its challenge, so it is extra
-			// vital that this renew operation does not happen inside our read lock!
-			renewQueue.insert(cert)
+			// the list of names on this cert should never be empty... programmer error?
+			if len(cert.Names) == 0 {
+				log.Warn("certificate has no names; removing from cache", zap.String("cert_key", certKey))
+				deleteQueue = append(deleteQueue, cert)
+				continue
+			}
+
+			// get the config associated with this certificate
+			cfg, err := certCache.getConfig(cert)
+			if err != nil {
+				log.Error("unable to get configuration to manage certificate; unable to renew",
+					zap.Strings("identifiers", cert.Names),
+					zap.Error(err))
+				continue
+			}
+			if cfg.OnDemand != nil {
+				continue
+			}
+
+			// ACME-specific: see if if ACME Renewal Info (ARI) window needs refreshing
+			if !cfg.DisableARI && cert.ari.NeedsRefresh() {
+				configs[cert.hash] = cfg
+				ariQueue = append(ariQueue, cert)
+			}
+
+			// if time is up or expires soon, we need to try to renew it
+			if cert.NeedsRenewal(cfg) {
+				configs[cert.hash] = cfg
+
+				// see if the certificate in storage has already been renewed, possibly by another
+				// instance that didn't coordinate with this one; if so, just load it (this
+				// might happen if another instance already renewed it - kinda sloppy but checking disk
+				// first is a simple way to possibly drastically reduce rate limit problems)
+				storedCertNeedsRenew, err := cfg.managedCertInStorageNeedsRenewal(ctx, cert)
+				if err != nil {
+					// hmm, weird, but not a big deal, maybe it was deleted or something
+					log.Warn("error while checking if stored certificate is also expiring soon",
+						zap.Strings("identifiers", cert.Names),
+						zap.Error(err))
+				} else if !storedCertNeedsRenew {
+					// if the certificate does NOT need renewal and there was no error, then we
+					// are good to just reload the certificate from storage instead of repeating
+					// a likely-unnecessary renewal procedure
+					reloadQueue = append(reloadQueue, cert)
+					continue
+				}
+
+				// the certificate in storage has not been renewed yet, so we will do it
+				// NOTE: It is super-important to note that the TLS-ALPN challenge requires
+				// a write lock on the cache in order to complete its challenge, so it is extra
+				// vital that this renew operation does not happen inside our read lock!
+				renewQueue.insert(cert)
+			}
 		}
-	}
-	certCache.mu.RUnlock()
+	}()
 
 	// Update ARI, and then for any certs where the ARI window changed,
 	// be sure to queue them for renewal if necessary
@@ -229,25 +232,46 @@ func (certCache *Cache) RenewManagedCertificates(ctx context.Context) error {
 func (certCache *Cache) queueRenewalTask(ctx context.Context, oldCert Certificate, cfg *Config) error {
 	log := certCache.logger.Named("maintenance")
 
+	// Get the name which we should use to renew this certificate;
+	// we only support managing certificates with one name per cert,
+	// so this should be easy.
+	renewName := oldCert.Names[0]
+	jobName := "renew_" + renewName
+
+	// If a previous attempt for this name failed, don't try again until the
+	// backoff schedule (the same retryIntervals used by doWithRetry) says
+	// we're allowed to. This is what actually paces retries now: each
+	// renewal job below makes just ONE attempt and returns, so it never
+	// occupies jm's dedup slot for longer than a single attempt takes.
+	// Without this check, a certificate that keeps needing renewal (e.g.
+	// because the underlying cause, like a DNS outage, hasn't cleared yet)
+	// would cause a new attempt on every single maintenance tick, which is
+	// exactly the hammering that retryIntervals exists to avoid.
+	if !renewalRetrySchedule.readyFor(jobName) {
+		log.Debug("certificate expires soon, but renewal already failed recently; waiting for backoff before retrying",
+			zap.Strings("identifiers", oldCert.Names))
+		return nil
+	}
+
 	timeLeft := expiresAt(oldCert.Leaf).Sub(time.Now().UTC())
 	log.Info("certificate expires soon; queuing for renewal",
 		zap.Strings("identifiers", oldCert.Names),
 		zap.Duration("remaining", timeLeft))
 
-	// Get the name which we should use to renew this certificate;
-	// we only support managing certificates with one name per cert,
-	// so this should be easy.
-	renewName := oldCert.Names[0]
-
-	// queue up this renewal job (is a no-op if already active or queued)
-	jm.Submit(cfg.Logger, "renew_"+renewName, func() error {
+	// Queue up this renewal job (is a no-op if already active or queued,
+	// e.g. because this same certificate was independently queued for
+	// renewal elsewhere, such as manageOne or an on-demand handshake).
+	// Since this job makes only a single attempt (renewCertOnce) instead of
+	// looping internally for up to maxRetryDuration, it will not block
+	// future maintenance ticks from making progress once it returns.
+	jm.Submit(cfg.Logger, jobName, func() error {
 		timeLeft := expiresAt(oldCert.Leaf).Sub(time.Now().UTC())
 		log.Info("attempting certificate renewal",
 			zap.Strings("identifiers", oldCert.Names),
 			zap.Duration("remaining", timeLeft))
 
 		// perform renewal - crucially, this happens OUTSIDE a lock on certCache
-		err := cfg.RenewCertAsync(ctx, renewName, false)
+		err := cfg.renewCertOnce(ctx, renewName, false)
 		if err != nil {
 			if cfg.OnDemand != nil {
 				// loaded dynamically, remove dynamically
@@ -255,8 +279,14 @@ func (certCache *Cache) queueRenewalTask(ctx context.Context, oldCert Certificat
 				certCache.removeCertificate(oldCert)
 				certCache.mu.Unlock()
 			}
+			if exhausted := renewalRetrySchedule.recordFailure(jobName, time.Now()); exhausted {
+				log.Error("final attempt; giving up until next scheduled renewal check finds the certificate still needs renewal",
+					zap.Strings("identifiers", oldCert.Names),
+					zap.Error(err))
+			}
 			return fmt.Errorf("%v %v", oldCert.Names, err)
 		}
+		renewalRetrySchedule.clear(jobName)
 
 		// successful renewal, so update in-memory cache by loading
 		// renewed certificate so it will be used with handshakes
@@ -299,40 +329,43 @@ func (certCache *Cache) updateOCSPStaples(ctx context.Context) {
 	var updateQueue []updateQueueEntry // certs that need a refreshed staple
 	var renewQueue []renewQueueEntry   // certs that need to be renewed (due to revocation)
 
-	// obtain brief read lock during our scan to see which staples need updating
-	certCache.mu.RLock()
-	for certHash, cert := range certCache.cache {
-		// no point in updating OCSP for expired or "synthetic" certificates
-		if cert.Leaf == nil || cert.Expired() {
-			continue
-		}
-		cfg, err := certCache.getConfig(cert)
-		if err != nil {
-			logger.Error("unable to get automation config for certificate; maintenance for this certificate will likely fail",
-				zap.Strings("identifiers", cert.Names),
-				zap.Error(err))
-			continue
-		}
-		// always try to replace revoked certificates, even if OCSP response is still fresh
-		if certShouldBeForceRenewed(cert) {
-			renewQueue = append(renewQueue, renewQueueEntry{
-				oldCert: cert,
-				cfg:     cfg,
-			})
-			continue
-		}
-		// if the status is not fresh, get a new one
-		var lastNextUpdate time.Time
-		if cert.ocsp != nil {
-			lastNextUpdate = cert.ocsp.NextUpdate
-			if cert.ocsp.Status != ocsp.Unknown && freshOCSP(cert.ocsp) {
-				// no need to update our staple if still fresh and not Unknown
+	// obtain brief read lock during our scan to see which staples need updating;
+	// it is always released, even if a config callback panics
+	func() {
+		certCache.mu.RLock()
+		defer certCache.mu.RUnlock()
+		for certHash, cert := range certCache.cache {
+			// no point in updating OCSP for expired or "synthetic" certificates
+			if cert.Leaf == nil || cert.Expired() {
 				continue
 			}
+			cfg, err := certCache.getConfig(cert)
+			if err != nil {
+				logger.Error("unable to get automation config for certificate; maintenance for this certificate will likely fail",
+					zap.Strings("identifiers", cert.Names),
+					zap.Error(err))
+				continue
+			}
+			// always try to replace revoked certificates, even if OCSP response is still fresh
+			if certShouldBeForceRenewed(cert) {
+				renewQueue = append(renewQueue, renewQueueEntry{
+					oldCert: cert,
+					cfg:     cfg,
+				})
+				continue
+			}
+			// if the status is not fresh, get a new one
+			var lastNextUpdate time.Time
+			if cert.ocsp != nil {
+				lastNextUpdate = cert.ocsp.NextUpdate
+				if cert.ocsp.Status != ocsp.Unknown && freshOCSP(cert.ocsp) {
+					// no need to update our staple if still fresh and not Unknown
+					continue
+				}
+			}
+			updateQueue = append(updateQueue, updateQueueEntry{cert, certHash, lastNextUpdate, cfg})
 		}
-		updateQueue = append(updateQueue, updateQueueEntry{cert, certHash, lastNextUpdate, cfg})
-	}
-	certCache.mu.RUnlock()
+	}()
 
 	// perform updates outside of any lock on certCache
 	for _, qe := range updateQueue {
@@ -347,7 +380,9 @@ func (certCache *Cache) updateOCSPStaples(ctx context.Context) {
 			continue
 		}
 
-		err := stapleOCSP(ctx, qe.cfg.OCSP, qe.cfg.Storage, &cert, nil)
+		// this is the background refresher, so read storage rather than the
+		// local cache to pick up staples refreshed by other instances
+		err := stapleOCSP(ctx, qe.cfg.OCSP, qe.cfg.groundTruthStorage(), &cert, nil)
 		if err != nil {
 			if cert.ocsp != nil {
 				// if there was no staple before, that's fine; otherwise we should log the error
@@ -848,8 +883,7 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 				continue
 			}
 			if len(siteAssets) == 0 {
-				logger.Info("deleting site folder because key is empty", zap.String("site_key", siteKey))
-				err := storage.Delete(ctx, siteKey)
+				err := deleteEmptySiteFolder(ctx, storage, logger, siteKey)
 				if err != nil {
 					return fmt.Errorf("deleting empty site folder %s: %v", siteKey, err)
 				}
@@ -857,6 +891,25 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 		}
 	}
 	return nil
+}
+
+// deleteEmptySiteFolder rechecks the listing under the same lock as
+// saveCertResource, since a save may have filled the folder in the meantime.
+func deleteEmptySiteFolder(ctx context.Context, storage Storage, logger *zap.Logger, siteKey string) error {
+	return withStorageFolderLock(ctx, storage, logger, siteKey, func() error {
+		assets, err := storage.List(ctx, siteKey, false)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("listing site folder: %w", err)
+		}
+		if len(assets) > 0 {
+			return nil
+		}
+		logger.Info("deleting site folder because key is empty", zap.String("site_key", siteKey))
+		return storage.Delete(ctx, siteKey)
+	})
 }
 
 // forceRenew forcefully renews cert and replaces it in the cache, and returns the new certificate. It is intended
@@ -932,11 +985,12 @@ func (cfg *Config) moveCompromisedPrivateKey(ctx context.Context, cert Certifica
 	err = cfg.Storage.Store(ctx, compromisedPrivKeyStorageKey, privKeyPEM)
 	if err != nil {
 		// better safe than sorry: as a last resort, try deleting the key so it won't be reused
-		cfg.Storage.Delete(ctx, privKeyStorageKey)
+		cfg.groundTruthStorage().Delete(ctx, privKeyStorageKey)
 		return err
 	}
 
-	err = cfg.Storage.Delete(ctx, privKeyStorageKey)
+	// delete through the cert storage so the local cache lets go of it too
+	err = cfg.groundTruthStorage().Delete(ctx, privKeyStorageKey)
 	if err != nil {
 		return err
 	}

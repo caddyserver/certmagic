@@ -1,0 +1,36 @@
+//go:build go1.27
+
+package certmagic
+
+import (
+	"crypto"
+	"crypto/mldsa"
+)
+
+const (
+	MLDSA44 = KeyType("mldsa44")
+	MLDSA65 = KeyType("mldsa65")
+	MLDSA87 = KeyType("mldsa87")
+)
+
+func maybePQCDecode(key crypto.PrivateKey) crypto.Signer {
+	switch key.(type) {
+	case *mldsa.PrivateKey:
+		return key.(crypto.Signer)
+	}
+
+	return nil
+}
+
+func maybePQCKeyGen(kt KeyType) (crypto.PrivateKey, error) {
+	switch kt {
+	case MLDSA44:
+		return mldsa.GenerateKey(mldsa.MLDSA44())
+	case MLDSA65:
+		return mldsa.GenerateKey(mldsa.MLDSA65())
+	case MLDSA87:
+		return mldsa.GenerateKey(mldsa.MLDSA87())
+	}
+
+	return nil, nil
+}

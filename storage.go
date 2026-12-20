@@ -16,6 +16,7 @@ package certmagic
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"path"
 	"regexp"
@@ -43,8 +44,9 @@ import (
 // whereas "directories" are only implicit by leading up to the
 // file.
 //
-// The Load, Delete, List, and Stat methods should return
-// fs.ErrNotExist if the key does not exist.
+// The Load, List, and Stat methods should return fs.ErrNotExist
+// if the key does not exist. Delete is different: see its method
+// comment (missing keys are not an error).
 //
 // Processes running in a cluster should use the same Storage
 // value (with the same configuration) in order to share
@@ -82,9 +84,11 @@ type Storage interface {
 
 	// Delete deletes the named key. If the name is a
 	// directory (i.e. prefix of other keys), all keys
-	// prefixed by this key should be deleted. An error
-	// should be returned only if the key still exists
-	// when the method returns.
+	// prefixed by this key should be deleted. It is not
+	// an error if the key does not exist (including when
+	// it was already deleted); return nil in that case.
+	// Return an error only if the key still exists when
+	// the method returns (the delete did not fully apply).
 	Delete(ctx context.Context, key string) error
 
 	// Exists returns true if the key exists either as
@@ -303,6 +307,23 @@ func CleanUpOwnLocks(ctx context.Context, logger *zap.Logger) {
 		}
 		delete(locks, lockKey)
 	}
+}
+
+// withStorageFolderLock serializes operations on a folder across storage
+// users. Both writers and cleaners must hold it for the entire operation,
+// including any check that the folder is empty before recursive deletion.
+func withStorageFolderLock(ctx context.Context, storage Storage, logger *zap.Logger, folder string, fn func() error) error {
+	// The complete storage path may be too long for a single lock filename.
+	lockKey := fmt.Sprintf("folder_%x", sha256.Sum256([]byte(folder)))
+	if err := acquireLock(ctx, storage, lockKey); err != nil {
+		return fmt.Errorf("locking folder %s: %w", folder, err)
+	}
+	defer func() {
+		if err := releaseLock(ctx, storage, lockKey); err != nil {
+			logger.Error("unable to unlock folder", zap.String("folder", folder), zap.Error(err))
+		}
+	}()
+	return fn()
 }
 
 func acquireLock(ctx context.Context, storage Storage, lockKey string) error {
