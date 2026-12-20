@@ -1161,8 +1161,14 @@ func (cfg *Config) renewStoredCert(ctx context.Context, name string, force, retr
 		}
 
 		if live != nil {
-			if err := live.install(); err != nil {
-				return err
+			installErr := live.install()
+			// Publish while still holding the issuance lock so notices for
+			// this name follow the same order as the writes to storage.
+			if err := cfg.publishRenewal(ctx, name, live); err != nil {
+				log.Warn("certificate saved but peers may keep serving the old certificate", zap.String("identifier", name), zap.Error(err))
+			}
+			if installErr != nil {
+				return installErr
 			}
 		}
 

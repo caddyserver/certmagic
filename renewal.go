@@ -37,11 +37,10 @@ type RenewOptions struct {
 // managed name, including the wildcard if applicable. This method does not
 // obtain a certificate for a missing name or expand wildcard matches.
 //
-// Other caches sharing storage receive no notification. They may keep
-// serving the old certificate and key until the cached certificate is due
-// for renewal. The periodic check (or a handshake for on-demand certificates)
-// then checks storage for a usable replacement. For immediate key rotation
-// across a cluster, reload the replacement into each other cache.
+// Peers sharing storage poll for forced renewals roughly once a minute,
+// including for cached on-demand certificates. Notifications are best effort
+// and expire after 24 hours. A publication failure is logged and does not
+// undo renewal. Verify each peer separately for urgent key rotations.
 //
 // Concurrent calls for the same config, name and options share one attempt.
 // The first caller's context controls that attempt. Other callers can stop

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	weakrand "math/rand/v2"
 	"path"
 	"runtime"
 	"strings"
@@ -61,6 +62,9 @@ func (certCache *Cache) maintainAssets(panicCount int) {
 	ocspTicker := time.NewTicker(certCache.options.OCSPCheckInterval)
 	certCache.optionsMu.RUnlock()
 
+	// Spread journal reads across instances sharing storage.
+	journalTicker := time.NewTicker(time.Minute + weakrand.N(10*time.Second))
+	defer journalTicker.Stop()
 	log.Info("started background certificate maintenance")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -68,6 +72,8 @@ func (certCache *Cache) maintainAssets(panicCount int) {
 
 	for {
 		select {
+		case <-journalTicker.C:
+			certCache.pollRenewals(ctx)
 		case <-renewalTicker.C:
 			err := certCache.RenewManagedCertificates(ctx)
 			if err != nil {

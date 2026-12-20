@@ -17,6 +17,7 @@ package certmagic
 import (
 	"fmt"
 	weakrand "math/rand/v2"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +74,10 @@ type Cache struct {
 
 	// Manual renewals in progress, keyed by exact subject and protected by mu.
 	renewals map[string]*managedRenewal
+
+	// Managed certificates per storage instance, protected by mu. Use
+	// reflect.Value for identity since Storage values need not be comparable.
+	journalStores map[reflect.Value]int
 
 	// Close this channel to cancel asset maintenance
 	stopChan chan struct{}
@@ -274,6 +279,12 @@ func (certCache *Cache) unsyncedCacheCertificate(cert Certificate) {
 		}
 	}
 
+	if cert.storage != nil {
+		if certCache.journalStores == nil {
+			certCache.journalStores = make(map[reflect.Value]int)
+		}
+		certCache.journalStores[reflect.ValueOf(cert.storage)]++
+	}
 	// store the certificate
 	certCache.cache[cert.hash] = cert
 	if !certCache.expiryDirty {
@@ -318,6 +329,13 @@ func (certCache *Cache) removeCertificate(cert Certificate) {
 		}
 	}
 
+	if storage := certCache.cache[cert.hash].storage; storage != nil {
+		key := reflect.ValueOf(storage)
+		certCache.journalStores[key]--
+		if certCache.journalStores[key] == 0 {
+			delete(certCache.journalStores, key)
+		}
+	}
 	// delete the actual cert from the cache
 	if old := certCache.cache[cert.hash]; old.managed && old.Leaf != nil && expiresAt(old.Leaf).Equal(certCache.earliest) {
 		certCache.expiryDirty = true

@@ -277,7 +277,7 @@ func (cfg *Config) loadCertResource(ctx context.Context, issuer Issuer, certName
 		return CertificateResource{}, fmt.Errorf("decoding certificate metadata: %v", err)
 	}
 
-	// the local cache only learns of renewals this instance does, so a cached
+	// the local cache may have missed a peer renewal, so a cached
 	// certificate due for renewal is the one a peer most likely replaced; the
 	// Storage read refreshes the local copy, so this is paid once per renewal
 	if ls, ok := storage.(localCacheStorage); ok && ls.readLocal {

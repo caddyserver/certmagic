@@ -57,6 +57,7 @@ type Certificate struct {
 
 	// Whether this certificate is under our management.
 	managed bool
+	storage Storage // source of renewal notifications for managed certificates
 
 	// The unique string identifying the issuer of this certificate.
 	issuerKey string
@@ -323,6 +324,7 @@ func (cfg *Config) managedCertificateFromResource(ctx context.Context, certRes C
 		return cert, fmt.Errorf("%w: %w", errUnusableCert, err)
 	}
 	cert.managed = true
+	cert.storage = cfg.Storage
 	cert.issuerKey = certRes.issuerKey
 	if ari, err := certRes.getARI(); err == nil && ari != nil {
 		cert.ari = *ari

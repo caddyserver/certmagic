@@ -22,6 +22,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -284,4 +285,150 @@ func TestRenewManagedCertificateIssuerFallback(t *testing.T) {
 	if fresh.issuerKey != fallback.id || fresh.Leaf.Equal(old) || !servedLeaf(t, cfg, first.ca, name).Equal(fresh.Leaf) {
 		t.Fatal("expected the replacement from the fallback issuer to be served")
 	}
+}
+
+type journalTestStore struct {
+	Storage
+	failRead, failWrite bool
+	polls, assets       int
+}
+
+func (s *journalTestStore) Load(ctx context.Context, key string) ([]byte, error) {
+	if key == renewalJournalKey {
+		s.polls++
+	} else {
+		s.assets++
+		if s.failRead {
+			return nil, errors.New("assets unavailable")
+		}
+	}
+	return s.Storage.Load(ctx, key)
+}
+
+func (s *journalTestStore) Store(ctx context.Context, key string, b []byte) error {
+	if key == renewalJournalKey && s.failWrite {
+		return errors.New("journal unavailable")
+	}
+	return s.Storage.Store(ctx, key, b)
+}
+
+func TestRenewManagedCertificateJournal(t *testing.T) {
+	const name = "site.example"
+	ctx := t.Context()
+	cfg, first := newRenewalTest(t, name)
+	fallback := &renewalIssuer{id: "second", ca: first.ca, key: first.key}
+	cfg.Issuers = append(cfg.Issuers, fallback)
+	cfg.LoadFirstUsableCert = true
+	peer := *cfg
+	store := &journalTestStore{Storage: cfg.Storage}
+	peer.Storage = store
+	peer.LocalCache = &FileStorage{Path: t.TempDir()}
+	peer.certCache = &Cache{cache: make(map[string]Certificate), cacheIndex: make(map[string][]string), logger: defaultTestLogger}
+	peer.certCache.SetOptions(CacheOptions{GetConfigForCert: func(Certificate) (*Config, error) { return &peer, nil }})
+	old, err := peer.CacheManagedCertificate(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.fail = errors.New("issuer offline")
+	var fresh Certificate
+	for range 2 {
+		fresh, err = cfg.RenewManagedCertificate(ctx, name, RenewOptions{RotateKey: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.failRead = true
+	peer.certCache.pollRenewals(ctx)
+	if !servedLeaf(t, &peer, first.ca, name).Equal(old.Leaf) {
+		t.Fatal("failed reload displaced old certificate")
+	}
+	store.failRead = false
+	peer.certCache.pollRenewals(ctx)
+	if !servedLeaf(t, &peer, first.ca, name).Equal(fresh.Leaf) {
+		t.Fatal("missed latest replacement from fallback issuer")
+	}
+	store.assets = 0
+	peer.certCache.pollRenewals(ctx)
+	if store.assets != 0 || store.polls != 3 || fallback.calls != 2 {
+		t.Fatalf("unexpected reads or issuance: %d assets, %d polls, %d issues", store.assets, store.polls, fallback.calls)
+	}
+	peer.certCache.mu.Lock()
+	peer.certCache.removeCertificate(fresh)
+	peer.certCache.mu.Unlock()
+	peer.certCache.pollRenewals(ctx)
+	if store.polls != 3 {
+		t.Fatal("still polling unused storage")
+	}
+}
+
+func TestRenewManagedCertificateJournalExpiry(t *testing.T) {
+	ctx := t.Context()
+	const name = "site.example"
+	cfg, issuer := newRenewalTest(t, name)
+	old := servedLeaf(t, cfg, issuer.ca, name)
+	seed := renewalJournal{
+		"expired": {Name: "old.example", Time: time.Now().Add(-25 * time.Hour)},
+		"recent":  {Name: "other.example", Time: time.Now().Add(-23 * time.Hour)},
+	}
+	data, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Storage.Store(ctx, renewalJournalKey, data); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := cfg.RenewManagedCertificate(ctx, name, RenewOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := readRenewals(ctx, cfg.Storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(j) != 2 || j["recent"].Name != "other.example" || j[hashCertificateChain([][]byte{old.Raw})].Hash != fresh.hash {
+		t.Fatalf("unexpected journal: %+v", j)
+	}
+	cfg.Storage = &journalTestStore{Storage: cfg.Storage, failWrite: true}
+	next, err := cfg.RenewManagedCertificate(ctx, name, RenewOptions{})
+	if err != nil || !servedLeaf(t, cfg, issuer.ca, name).Equal(next.Leaf) {
+		t.Fatalf("journal failure affected local renewal: %v", err)
+	}
+}
+
+func TestRenewManagedCertificateJournalTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(2 * lockFreshnessInterval)
+		const name = "timer.example"
+		cfg, issuer := newRenewalTest(t, name)
+		peer := *cfg
+		peer.OnDemand = &OnDemandConfig{}
+		peer.certCache = NewCache(CacheOptions{GetConfigForCert: func(Certificate) (*Config, error) { return &peer, nil }, Logger: defaultTestLogger})
+		defer peer.certCache.Stop()
+		if _, err := peer.CacheManagedCertificate(t.Context(), name); err != nil {
+			t.Fatal(err)
+		}
+		first, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A stale peer forces another renewal before seeing the first notice.
+		latest, err := peer.RenewManagedCertificate(t.Context(), name, RenewOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.certCache.SetOptions(CacheOptions{GetConfigForCert: func(Certificate) (*Config, error) { return cfg, nil }})
+		cfg.certCache.pollRenewals(t.Context())
+		if first.hash == latest.hash || !servedLeaf(t, cfg, issuer.ca, name).Equal(latest.Leaf) {
+			t.Fatal("missed renewal by stale writer")
+		}
+		final, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(71 * time.Second)
+		synctest.Wait()
+		if !servedLeaf(t, &peer, issuer.ca, name).Equal(final.Leaf) {
+			t.Fatal("on-demand peer did not refresh on timer")
+		}
+	})
 }
