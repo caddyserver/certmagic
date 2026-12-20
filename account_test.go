@@ -17,7 +17,6 @@ package certmagic
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -523,44 +522,64 @@ func TestGetEmailFromRecent(t *testing.T) {
 // setting up an entire ACME CA endpoint.
 var agreementTestURL string
 
+// accountSaveStorage lets a lookup run between the two writes in saveAccount.
+type accountSaveStorage struct {
+	Storage
+	key       string
+	beforeKey func()
+}
+
+func (s accountSaveStorage) Store(ctx context.Context, key string, value []byte) error {
+	if key == s.key {
+		s.beforeKey()
+	}
+	return s.Storage.Store(ctx, key, value)
+}
+
 func TestGetEmailFromRecentIgnoresPartiallySavedAccount(t *testing.T) {
-	ctx := context.Background()
+	for _, tc := range []struct{ name, email string }{
+		{"no contact", ""},
+		{"explicit contact", "ops+acme@example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			oldDefault, oldDiscovered := DefaultACME.Email, discoveredEmail
+			DefaultACME.Email, discoveredEmail = "", ""
+			t.Cleanup(func() { DefaultACME.Email, discoveredEmail = oldDefault, oldDiscovered })
 
-	am := &ACMEIssuer{CA: dummyCA, Logger: zap.NewNop(), mu: new(sync.Mutex)}
-	testConfig := &Config{
-		Issuers:   []Issuer{am},
-		Storage:   &FileStorage{Path: t.TempDir()},
-		Logger:    defaultTestLogger,
-		certCache: new(Cache),
-	}
-	am.config = testConfig
-
-	DefaultACME.Email = ""
-	discoveredEmail = ""
-	defer func() { discoveredEmail = "" }()
-
-	// Simulate another obtain that is in the middle of saveAccount for an
-	// account without a contact: the registration has been stored, but the
-	// private key has not been stored yet.
-	account, err := am.newAccount("")
-	if err != nil {
-		t.Fatalf("Error creating account: %v", err)
-	}
-	regBytes, err := json.MarshalIndent(account, "", "\t")
-	if err != nil {
-		t.Fatalf("Error encoding account: %v", err)
-	}
-	if err := testConfig.Storage.Store(ctx, am.storageKeyUserReg(am.CA, ""), regBytes); err != nil {
-		t.Fatalf("Error storing registration: %v", err)
-	}
-
-	if err := am.setEmail(ctx, false); err != nil {
-		t.Fatalf("setEmail error: %v", err)
-	}
-	if email := am.getEmail(); email != "" {
-		t.Errorf("Expected no email while the most recent account is incomplete, but got '%s'", email)
-	}
-	if discoveredEmail != "" {
-		t.Errorf("Expected no discovered email while the most recent account is incomplete, but got '%s'", discoveredEmail)
+			base := &FileStorage{Path: t.TempDir()}
+			am := &ACMEIssuer{CA: dummyCA, Logger: zap.NewNop(), mu: new(sync.Mutex)}
+			am.config = &Config{Storage: base}
+			account, err := am.newAccount(tc.email)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checked := false
+			am.config.Storage = accountSaveStorage{
+				Storage: base,
+				key:     am.storageKeyUserPrivateKey(am.CA, tc.email),
+				beforeKey: func() {
+					if !base.Exists(ctx, am.storageKeyUserReg(am.CA, tc.email)) {
+						t.Fatal("registration not written before key")
+					}
+					checked = true
+					if err := am.setEmail(ctx, false); err != nil {
+						t.Fatal(err)
+					}
+					if email := am.getEmail(); email != "" || discoveredEmail != "" {
+						t.Errorf("incomplete account supplied email %q, cached %q", email, discoveredEmail)
+					}
+				},
+			}
+			if err := am.saveAccount(ctx, am.CA, account); err != nil {
+				t.Fatal(err)
+			}
+			if !checked {
+				t.Fatal("lookup did not run during save")
+			}
+			if email, ok := am.mostRecentAccountEmail(ctx, am.CA); !ok || email != tc.email {
+				t.Fatalf("completed account: got (%q, %v), want (%q, true)", email, ok, tc.email)
+			}
+		})
 	}
 }
