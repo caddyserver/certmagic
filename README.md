@@ -310,7 +310,7 @@ myTLSConfig.NextProtos = append(myTLSConfig.NextProtos, acmez.ACMETLS1Protocol)
 httpMux = myACME.HTTPChallengeHandler(httpMux)
 ```
 
-Great! This example grants you much more flexibility for advanced programs. However, _the vast majority of you will only use the high-level functions described earlier_, especially since you can still customize them by setting the package-level `Default` config.
+For different issuers or a mix of startup and on-demand management, see [Choosing an issuer during a TLS handshake](docs/multiple-configs.md).
 
 
 ### Wildcard certificates
