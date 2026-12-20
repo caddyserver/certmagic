@@ -32,6 +32,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -751,6 +752,9 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 
 			issuedCert, err = issuer.Issue(ctx, useCSR)
 			if err == nil {
+				err = validateIssuedCertificate(issuedCert, privKeyPEM, csr)
+			}
+			if err == nil {
 				issuerUsed = issuer
 				break
 			}
@@ -1071,6 +1075,9 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 
 			issuedCert, err = issuer.Issue(ctx, useCSR)
 			if err == nil {
+				err = validateIssuedCertificate(issuedCert, certRes.PrivateKeyPEM, csr)
+			}
+			if err == nil {
 				issuerUsed = issuer
 				break
 			}
@@ -1149,6 +1156,55 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 	}
 
 	return err
+}
+
+// validateIssuedCertificate checks the response before committing to an issuer.
+// Use the original CSR for the requested SANs, even when an issuer like ZeroSSL
+// needs a different wire CSR. Trust roots are a matter for the relying client.
+func validateIssuedCertificate(issued *IssuedCertificate, keyPEM []byte, csr *x509.CertificateRequest) error {
+	if issued == nil {
+		return errors.New("issuer returned no certificate")
+	}
+	pair, err := tls.X509KeyPair(issued.Certificate, keyPEM)
+	if err != nil {
+		return fmt.Errorf("invalid issued certificate or key pair: %v", err)
+	}
+	// X509KeyPair checks the leaf against the private key, but does not
+	// parse the rest of the chain. Leaf may be nil with x509keypairleaf=0.
+	for i, der := range pair.Certificate {
+		if i == 0 && pair.Leaf != nil {
+			continue
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return fmt.Errorf("parsing issued certificate at chain index %d: %v", i, err)
+		}
+		if i == 0 {
+			pair.Leaf = cert
+		}
+	}
+	leaf := pair.Leaf
+	for _, name := range csr.DNSNames {
+		if err := leaf.VerifyHostname(name); err != nil {
+			return fmt.Errorf("issued certificate does not cover requested DNS name: %v", err)
+		}
+	}
+	for _, ip := range csr.IPAddresses {
+		if err := leaf.VerifyHostname(ip.String()); err != nil {
+			return fmt.Errorf("issued certificate does not cover requested IP: %v", err)
+		}
+	}
+	for _, email := range csr.EmailAddresses {
+		if !slices.Contains(leaf.EmailAddresses, email) {
+			return fmt.Errorf("issued certificate does not cover email %q", email)
+		}
+	}
+	for _, uri := range csr.URIs {
+		if !slices.ContainsFunc(leaf.URIs, func(u *url.URL) bool { return u.String() == uri.String() }) {
+			return fmt.Errorf("issued certificate does not cover URI %q", uri)
+		}
+	}
+	return nil
 }
 
 // generateCSR generates a CSR for the given SANs. If useCN is true, CommonName will get the first SAN (TODO: this is only a temporary hack for ZeroSSL API support).
