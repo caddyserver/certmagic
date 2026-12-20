@@ -404,10 +404,12 @@ type SubjectIssuer struct {
 	Subject, IssuerKey string
 }
 
-// EarliestManagedExpiration returns the earliest time at which a managed
-// certificate in the cache expires, and false if the cache holds no managed
-// certificates. It walks the cache under its read lock, so it is meant for
-// infrequent callers such as a metrics collector being scraped.
+// EarliestManagedExpiration returns the earliest expiration among cached
+// managed certificates with a parsed leaf, including certificates that have
+// already expired. If there are none, it returns the zero time and false.
+//
+// It scans the cache under a read lock and is intended for infrequent
+// calls, such as when collecting metrics.
 func (certCache *Cache) EarliestManagedExpiration() (time.Time, bool) {
 	certCache.mu.RLock()
 	defer certCache.mu.RUnlock()
