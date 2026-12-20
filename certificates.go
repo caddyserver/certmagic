@@ -39,8 +39,8 @@ import (
 type Certificate struct {
 	tls.Certificate
 
-	// Names is the list of subject names this
-	// certificate is signed for.
+	// Names lists the subjects used for certificate lookup. By default,
+	// these come from the leaf certificate's SANs, excluding CommonName.
 	Names []string
 
 	// Optional; user-provided, and arbitrary.
@@ -521,9 +521,8 @@ func fillCertFromLeaf(cert *Certificate, tlsCert tls.Certificate) error {
 		cert.Certificate.Leaf = leaf
 	}
 
-	// for convenience, we do want to assemble all the subjects on the certificate
-	// into one list (except for CommonName, which has been deprecated for ~30 years,
-	// and becomes problematic in several instances, e.g. #356)
+	// An issuer may set a descriptive CommonName unrelated to the SAN
+	// used to store and reload a managed certificate (see #356).
 	for _, name := range leaf.DNSNames {
 		cert.Names = append(cert.Names, strings.ToLower(name))
 	}
@@ -538,7 +537,7 @@ func fillCertFromLeaf(cert *Certificate, tlsCert tls.Certificate) error {
 	}
 	if len(cert.Names) == 0 {
 		if leaf.Subject.CommonName != "" {
-			return fmt.Errorf("certificate only has CommonName, which is not supported (deprecated in year 2000)")
+			return fmt.Errorf("certificate has only a CommonName and requires a subject alternative name")
 		}
 		return fmt.Errorf("certificate has no SANs")
 	}
