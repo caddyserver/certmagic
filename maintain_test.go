@@ -163,6 +163,8 @@ func TestQueueRenewalTaskPacesRetriesItself(t *testing.T) {
 // TestMaintenanceReleasesReadLockOnPanic ensures a panicking config callback
 // does not leave the cache read-locked (caddyserver/caddy#8231).
 func TestMaintenanceReleasesReadLockOnPanic(t *testing.T) {
+	const wantPanic = "GetConfigForCert panic"
+
 	for _, tc := range []struct {
 		name string
 		scan func(*Cache)
@@ -172,7 +174,7 @@ func TestMaintenanceReleasesReadLockOnPanic(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := NewCache(CacheOptions{
-				GetConfigForCert: func(Certificate) (*Config, error) { panic("boom") },
+				GetConfigForCert: func(Certificate) (*Config, error) { panic(wantPanic) },
 			})
 			defer c.Stop()
 			c.cacheCertificate(Certificate{
@@ -185,7 +187,11 @@ func TestMaintenanceReleasesReadLockOnPanic(t *testing.T) {
 			})
 
 			func() {
-				defer func() { _ = recover() }()
+				defer func() {
+					if got := recover(); got != wantPanic {
+						t.Fatalf("recovered %v, want %q", got, wantPanic)
+					}
+				}()
 				tc.scan(c)
 			}()
 
