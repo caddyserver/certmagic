@@ -950,6 +950,14 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 
 	name = cfg.transformSubject(ctx, log, name)
 
+	return cfg.renewStoredCert(ctx, name, force, retry, interactive, nil)
+}
+
+// renewStoredCert renews the certificate in storage. If it's missing, a new one
+// is obtained, unless it's a manual renewal, which requires an existing one. That
+// also replaces the cached certificate while the issuance lock is held.
+func (cfg *Config) renewStoredCert(ctx context.Context, name string, force, retry, interactive bool, live *managedRenewal) error {
+	log := cfg.Logger.Named("renew")
 	// ensure storage is writeable and readable
 	// TODO: this is not necessary every time; should only perform check once every so often for each storage, which may require some global state...
 	err := cfg.checkStorage(ctx)
@@ -1136,9 +1144,26 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 			IssuerData:     metaJSON,
 			issuerKey:      issuerKey,
 		}
+		if live != nil {
+			// Prepare the exact result before saving. A lookup by name after
+			// saving can select an older certificate from another issuer.
+			live.cert, err = cfg.managedCertificateFromResource(ctx, newCertRes)
+			if err != nil {
+				return err
+			}
+			if err := live.checkReplacement(name); err != nil {
+				return err
+			}
+		}
 		err = cfg.saveCertResource(ctx, issuerUsed, newCertRes)
 		if err != nil {
 			return fmt.Errorf("[%s] Renew: saving assets: %v", name, err)
+		}
+
+		if live != nil {
+			if err := live.install(); err != nil {
+				return err
+			}
 		}
 
 		log.Info("certificate renewed successfully",
@@ -1170,7 +1195,7 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 	} else {
 		err = f(ctx)
 	}
-	if missingInStorage {
+	if missingInStorage && live == nil {
 		log.Info("certificate resources not found in storage while renewing (may have been cleaned up); obtaining a new certificate instead",
 			zap.String("identifier", name))
 		return cfg.obtainCertWithLock(ctx, cfg.Logger.Named("obtain"), name, lockKey, retry, interactive)
