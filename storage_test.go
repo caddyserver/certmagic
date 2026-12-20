@@ -166,36 +166,51 @@ func TestStoreTxFailureKeepsPreviousValues(t *testing.T) {
 	}
 }
 
-// unreadableStorage fails every load with an error other than fs.ErrNotExist.
-type unreadableStorage struct{ Storage }
-
-func (unreadableStorage) Load(context.Context, string) ([]byte, error) {
-	return nil, errors.New("injected load failure")
+type unreadableStorage struct {
+	Storage
+	failKey string
 }
 
-func TestStoreTxFailureKeepsUnreadableValue(t *testing.T) {
-	ctx := context.Background()
-	base := &FileStorage{Path: t.TempDir()}
-	if err := base.Store(ctx, "key", []byte("old")); err != nil {
-		t.Fatal(err)
+func (s unreadableStorage) Load(ctx context.Context, key string) ([]byte, error) {
+	if key == s.failKey {
+		return nil, fmt.Errorf("loading %s: %w", key, fs.ErrPermission)
 	}
-	storage := unreadableStorage{failingStorage{Storage: base, failKey: "key", failValue: "new"}}
-	if err := storeTx(ctx, storage, []keyValue{{key: "key", value: []byte("new")}}); err == nil {
-		t.Fatal("expected an error")
-	}
-	if got, err := base.Load(ctx, "key"); err != nil || string(got) != "old" {
-		t.Errorf("got %q (error: %v), want the previous value", got, err)
+	return s.Storage.Load(ctx, key)
+}
+
+func TestStoreTxReadFailureDoesNotWrite(t *testing.T) {
+	ctx := t.Context()
+	all := []keyValue{{"site.key", []byte("new key")}, {"site.crt", []byte("new cert")}, {"site.json", []byte("new metadata")}}
+	for _, kv := range all {
+		t.Run(kv.key, func(t *testing.T) {
+			base := &FileStorage{Path: t.TempDir()}
+			for _, item := range all {
+				if err := base.Store(ctx, item.key, []byte("old")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			storage := &recordingStorage{Storage: unreadableStorage{Storage: base, failKey: kv.key}}
+			if err := storeTx(ctx, storage, all); !errors.Is(err, fs.ErrPermission) {
+				t.Errorf("got %v, want permission error", err)
+			}
+			for _, call := range storage.calls {
+				if call.name == "Store" || call.name == "Delete" {
+					t.Errorf("unexpected %s after incomplete snapshot", call.name)
+				}
+			}
+		})
 	}
 }
 
 func TestStoreTxReportsFailedRestore(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	base := &FileStorage{Path: t.TempDir()}
 	if err := base.Store(ctx, "a", []byte("old")); err != nil {
 		t.Fatal(err)
 	}
 	errRestore := errors.New("injected restore failure")
-	storage := failingStorage{Storage: restoreFailer{base, errRestore}, failKey: "b", failValue: "new"}
+	storage := failingStorage{Storage: restoreFailer{base, errRestore}, failKey: "b", failValue: "new", onFail: cancel}
 	err := storeTx(ctx, storage, []keyValue{{key: "a", value: []byte("new")}, {key: "b", value: []byte("new")}})
 	if !errors.Is(err, errRestore) || !strings.Contains(err.Error(), "injected store failure") {
 		t.Errorf("got error %v, want both the store and the restore failure", err)
@@ -210,6 +225,9 @@ type restoreFailer struct {
 
 func (s restoreFailer) Store(ctx context.Context, key string, value []byte) error {
 	if string(value) == "old" {
+		if _, ok := ctx.Deadline(); !ok || ctx.Err() != nil {
+			return errors.New("expected a live rollback context with a deadline")
+		}
 		return s.err
 	}
 	return s.Storage.Store(ctx, key, value)

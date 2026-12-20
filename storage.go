@@ -196,39 +196,46 @@ type KeyInfo struct {
 	IsTerminal bool // false for directories (keys that act as prefix for other keys)
 }
 
-// storeTx stores all the values or none at all. If storing a value fails, the
-// keys written so far are restored to the values they had before, or deleted
-// if they did not exist. An interrupted process restores nothing.
+// storeTx saves a set of related values and attempts to restore the
+// previous set on a write error. Callers must coordinate concurrent writers.
+// A crash or storage failure during rollback can still leave a partial set.
 func storeTx(ctx context.Context, s Storage, all []keyValue) error {
-	previous := make([][]byte, len(all))
-	loadErrs := make([]error, len(all))
+	// Snapshot every key before writing. Only a missing key is safe
+	// to delete on rollback. An unreadable key may still hold valid data.
+	previous := make(map[string][]byte, len(all))
+	for _, kv := range all {
+		value, err := s.Load(ctx, kv.key)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("loading previous value of %s: %w", kv.key, err)
+		}
+		previous[kv.key] = value
+	}
+
 	for i, kv := range all {
-		previous[i], loadErrs[i] = s.Load(ctx, kv.key)
 		err := s.Store(ctx, kv.key, kv.value)
 		if err == nil {
 			continue
 		}
 
-		// the context may be what failed the write, but the
-		// previous values need to be restored regardless
-		restoreCtx := context.WithoutCancel(ctx)
+		// Cancellation may have caused the failure. Give the entire rollback
+		// its own time budget so a stalled backend cannot hold locks forever.
+		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
 		errs := []error{err}
-
-		// include the key that failed, since a storage
-		// can return an error after writing the value
+		// A backend can return an error after committing the failed write.
 		for j := i; j >= 0; j-- {
+			key := all[j].key
 			var restoreErr error
-			switch {
-			case loadErrs[j] == nil:
-				restoreErr = s.Store(restoreCtx, all[j].key, previous[j])
-			case j == i && !errors.Is(loadErrs[j], fs.ErrNotExist):
-				// there might be a previous value which is still intact
-				continue
-			default:
-				restoreErr = s.Delete(restoreCtx, all[j].key)
+			if value, existed := previous[key]; existed {
+				restoreErr = s.Store(restoreCtx, key, value)
+			} else {
+				restoreErr = s.Delete(restoreCtx, key)
 			}
 			if restoreErr != nil {
-				errs = append(errs, fmt.Errorf("restoring %s: %w", all[j].key, restoreErr))
+				errs = append(errs, fmt.Errorf("restoring %s: %w", key, restoreErr))
 			}
 		}
 		return errors.Join(errs...)
