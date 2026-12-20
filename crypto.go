@@ -153,7 +153,12 @@ func (cfg *Config) saveCertResource(ctx context.Context, issuer Issuer, cert Cer
 		},
 	}
 
-	return storeTx(ctx, cfg.groundTruthStorage(), all)
+	// Keep the cleaner from deleting a newly created folder before the
+	// first asset is written.
+	folder := StorageKeys.CertsSitePrefix(issuerKey, certKey)
+	return withStorageFolderLock(ctx, cfg.Storage, cfg.Logger, folder, func() error {
+		return storeTx(ctx, cfg.groundTruthStorage(), all)
+	})
 }
 
 // loadCertResourceAnyIssuer loads and returns the certificate resource from any

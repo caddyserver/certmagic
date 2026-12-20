@@ -5,8 +5,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"math/big"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -200,5 +202,152 @@ func TestMaintenanceReleasesReadLockOnPanic(t *testing.T) {
 			}
 			c.mu.Unlock()
 		})
+	}
+}
+
+// emptyListingStorage runs hook when the nth listing of the watched key comes
+// back empty, before returning that listing to the caller. It stands for
+// another goroutine running between the cleaner's listing of a site folder and
+// what the cleaner does next.
+type emptyListingStorage struct {
+	*FileStorage
+	watch        string
+	nth          int32
+	seen         atomic.Int32
+	hook         func()
+	beforeDelete func()
+}
+
+func (s *emptyListingStorage) Delete(ctx context.Context, key string) error {
+	if key == s.watch && s.beforeDelete != nil {
+		s.beforeDelete()
+	}
+	return s.FileStorage.Delete(ctx, key)
+}
+
+func (s *emptyListingStorage) List(ctx context.Context, prefix string, recursive bool) ([]string, error) {
+	keys, err := s.FileStorage.List(ctx, prefix, recursive)
+	if prefix == s.watch && err == nil && len(keys) == 0 && s.seen.Add(1) == s.nth {
+		s.hook()
+	}
+	return keys, err
+}
+
+// cleanRaceSetup returns what the tests of storage cleaning against a
+// first-time save have in common: a storage in which the site folder of
+// domain exists and is empty, as it is right after a save has created it,
+// and a config and issuer to do that save with.
+func cleanRaceSetup(t *testing.T, domain string) (*emptyListingStorage, *Config, Issuer, CleanStorageOptions) {
+	t.Helper()
+
+	issuer := &ACMEIssuer{CA: "https://example.com/acme/directory"}
+	siteKey := StorageKeys.CertsSitePrefix(issuer.IssuerKey(), domain)
+	fileStorage := &FileStorage{Path: t.TempDir()}
+	if err := os.MkdirAll(fileStorage.Filename(siteKey), 0o700); err != nil {
+		t.Fatalf("Expected no error creating site folder, got: %v", err)
+	}
+	storage := &emptyListingStorage{FileStorage: fileStorage, watch: siteKey}
+	cfg := &Config{
+		Issuers: []Issuer{issuer},
+		Storage: storage,
+		Logger:  defaultTestLogger,
+		certCache: &Cache{
+			cache:      make(map[string]Certificate),
+			cacheIndex: make(map[string][]string),
+			logger:     defaultTestLogger,
+		},
+	}
+	issuer.config = cfg
+
+	return storage, cfg, issuer, CleanStorageOptions{Logger: defaultTestLogger, ExpiredCerts: true}
+}
+
+func TestCleanStorageDeletesEmptySiteFolder(t *testing.T) {
+	ctx := context.Background()
+	storage, _, _, opts := cleanRaceSetup(t, "example.com")
+
+	if err := CleanStorage(ctx, storage, opts); err != nil {
+		t.Fatalf("Expected no error cleaning storage, got: %v", err)
+	}
+
+	if storage.Exists(ctx, storage.watch) {
+		t.Errorf("Expected the empty site folder %s to be deleted", storage.watch)
+	}
+}
+
+// A site folder that a save fills after the cleaner listed it as empty must
+// not be deleted on the strength of that listing (issue #426).
+func TestCleanStorageKeepsSiteFolderFilledAfterItWasListedEmpty(t *testing.T) {
+	ctx := context.Background()
+	const domain = "example.com"
+	storage, cfg, issuer, opts := cleanRaceSetup(t, domain)
+
+	// the cleaner lists a site folder twice before it decides to delete it;
+	// the save happens right after the second listing
+	storage.nth = 2
+	storage.hook = func() { saveTestCertResource(t, cfg, issuer, domain, time.Now()) }
+
+	if err := CleanStorage(ctx, storage, opts); err != nil {
+		t.Fatalf("Expected no error cleaning storage, got: %v", err)
+	}
+
+	if storage.seen.Load() < storage.nth {
+		t.Fatalf("Expected the cleaner to list the site folder at least %d times, got %d", storage.nth, storage.seen.Load())
+	}
+	assertCertResourceStored(t, storage, issuer, domain)
+}
+
+// trySaveStorage reports contention instead of blocking a synchronous
+// save attempted from inside the cleaner's Delete call.
+type trySaveStorage struct {
+	*FileStorage
+}
+
+var errFolderLocked = errors.New("folder locked")
+
+func (s trySaveStorage) Lock(ctx context.Context, key string) error {
+	locked, err := s.TryLock(ctx, key)
+	if err != nil {
+		return err
+	}
+	if !locked {
+		return errFolderLocked
+	}
+	return nil
+}
+
+func TestSaveCertResourceWaitsForCleanerDeletingSiteFolder(t *testing.T) {
+	ctx := context.Background()
+	const domain = "example.com"
+	storage, cfg, issuer, opts := cleanRaceSetup(t, domain)
+	certRes := testIssuedCertResource(t, issuer, domain, time.Now())
+	cfg.Storage = trySaveStorage{storage.FileStorage}
+
+	var saveErr error
+	storage.beforeDelete = func() {
+		saveErr = cfg.saveCertResource(ctx, issuer, certRes)
+	}
+	if err := CleanStorage(ctx, storage, opts); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(saveErr, errFolderLocked) {
+		t.Fatalf("save during deletion returned %v, want folder lock contention", saveErr)
+	}
+	if err := cfg.saveCertResource(ctx, issuer, certRes); err != nil {
+		t.Fatalf("save after cleanup: %v", err)
+	}
+	assertCertResourceStored(t, storage, issuer, domain)
+}
+
+func assertCertResourceStored(t *testing.T, storage Storage, issuer Issuer, domain string) {
+	t.Helper()
+	for _, key := range []string{
+		StorageKeys.SitePrivateKey(issuer.IssuerKey(), domain),
+		StorageKeys.SiteCert(issuer.IssuerKey(), domain),
+		StorageKeys.SiteMeta(issuer.IssuerKey(), domain),
+	} {
+		if !storage.Exists(context.Background(), key) {
+			t.Errorf("Expected %s to be in storage after the save and the cleaning", key)
+		}
 	}
 }
