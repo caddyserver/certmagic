@@ -174,11 +174,6 @@ func (s *FileStorage) Filename(key string) string {
 func (s *FileStorage) obtainLock(ctx context.Context, name string, attempts int) (bool, error) {
 	filename := s.lockFilename(name)
 
-	// sometimes the lockfiles read as empty (size 0) or partially written - this is either
-	// a stale lock or it is currently being written; we can retry a few times in this case,
-	// as it has been shown to help (issue #232)
-	var emptyCount int
-
 	for {
 		// if attempts is negative then we should allow the loop
 		// to retry until the context is done, otherwise we decrement
@@ -202,49 +197,7 @@ func (s *FileStorage) obtainLock(ctx context.Context, name string, attempts int)
 			return false, fmt.Errorf("creating lock file: %v", err)
 		}
 
-		// lock file already exists
-
-		var meta lockMeta
-		f, err := os.Open(filename)
-		if err == nil {
-			err2 := json.NewDecoder(f).Decode(&meta)
-			f.Close()
-			if err2 != nil {
-				// see issue #232: this can error if the file is empty, which happens
-				// sometimes when the disk is REALLY slow; it can also error if the file
-				// is only partially written, which is what a process that crashes while
-				// updating its lockfile leaves behind. Retry a few times, then treat it
-				// as stale: its timestamps are unusable, so the stale-lock detection
-				// below can't work, and failing here would make the lock unacquirable
-				// forever.
-				emptyCount++
-				if emptyCount < 8 {
-					// wait for brief time and retry; could be that the file is in the process
-					// of being written or updated (which involves truncating) - see issue #232
-					select {
-					case <-time.After(250 * time.Millisecond):
-					case <-ctx.Done():
-						return false, ctx.Err()
-					}
-					continue
-				}
-
-				// lockfile is empty or unreadable multiple times; I *think* we can assume
-				// the previous acquirer either crashed or had some sort of failure that
-				// caused them to be unable to fully acquire or retain the lock, therefore
-				// we should treat it as if the lockfile did not exist
-				if errors.Is(err2, io.EOF) {
-					defaultLogger.Sugar().Infof("[%s] %s: Empty lockfile (%v) - likely previous process crashed or storage medium failure; treating as stale", s, filename, err2)
-				} else {
-					defaultLogger.Sugar().Infof("[%s] %s: Unreadable lockfile (%v) - likely previous process crashed or storage medium failure; treating as stale", s, filename, err2)
-				}
-
-				// the timestamps may have been partially decoded from a corrupt
-				// lockfile; don't trust them to tell whether the lock is stale
-				meta = lockMeta{}
-			}
-		}
-
+		meta, err := readLockMeta(filename)
 		switch {
 		case os.IsNotExist(err):
 			// must have just been removed; try again to create it
@@ -252,7 +205,7 @@ func (s *FileStorage) obtainLock(ctx context.Context, name string, attempts int)
 
 		case err != nil:
 			// unexpected error
-			return false, fmt.Errorf("accessing lock file: %v", err)
+			return false, fmt.Errorf("accessing lock file: %w", err)
 
 		case fileLockIsStale(meta):
 			// lock file is stale - delete it and try again to obtain lock
@@ -314,6 +267,34 @@ func (s *FileStorage) lockFilename(name string) string {
 
 func (s *FileStorage) lockDir() string {
 	return filepath.Join(s.Path, "locks")
+}
+
+// readLockMeta reads the lock timestamps without mistaking a filesystem
+// read error for a corrupt file.
+func readLockMeta(filename string) (lockMeta, error) {
+	f, err := os.Open(filename)
+	if err != nil {
+		return lockMeta{}, err
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, 2048))
+	if err != nil {
+		return lockMeta{}, err
+	}
+	var meta lockMeta
+	if err := json.Unmarshal(data, &meta); err == nil && (!meta.Created.IsZero() || !meta.Updated.IsZero()) {
+		return meta, nil
+	}
+
+	// Refresh truncates the file before rewriting it (#232). A partial
+	// write can be transient or survive a crash. Use the file's mtime
+	// for the usual stale check, ignoring any partially decoded fields.
+	info, err := f.Stat()
+	if err != nil {
+		return lockMeta{}, err
+	}
+	return lockMeta{Updated: info.ModTime()}, nil
 }
 
 func fileLockIsStale(meta lockMeta) bool {
