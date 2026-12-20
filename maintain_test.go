@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -209,15 +210,23 @@ func TestMaintenanceReleasesReadLockOnPanic(t *testing.T) {
 // another goroutine running between the cleaner's listing of a site folder and
 // what the cleaner does next.
 type emptyListingStorage struct {
-	Storage
-	watch string
-	nth   int32
-	seen  atomic.Int32
-	hook  func()
+	*FileStorage
+	watch        string
+	nth          int32
+	seen         atomic.Int32
+	hook         func()
+	beforeDelete func()
+}
+
+func (s *emptyListingStorage) Delete(ctx context.Context, key string) error {
+	if key == s.watch && s.beforeDelete != nil {
+		s.beforeDelete()
+	}
+	return s.FileStorage.Delete(ctx, key)
 }
 
 func (s *emptyListingStorage) List(ctx context.Context, prefix string, recursive bool) ([]string, error) {
-	keys, err := s.Storage.List(ctx, prefix, recursive)
+	keys, err := s.FileStorage.List(ctx, prefix, recursive)
 	if prefix == s.watch && err == nil && len(keys) == 0 && s.seen.Add(1) == s.nth {
 		s.hook()
 	}
@@ -237,7 +246,7 @@ func cleanRaceSetup(t *testing.T, domain string) (*emptyListingStorage, *Config,
 	if err := os.MkdirAll(fileStorage.Filename(siteKey), 0o700); err != nil {
 		t.Fatalf("Expected no error creating site folder, got: %v", err)
 	}
-	storage := &emptyListingStorage{Storage: fileStorage, watch: siteKey, hook: func() {}}
+	storage := &emptyListingStorage{FileStorage: fileStorage, watch: siteKey}
 	cfg := &Config{
 		Issuers: []Issuer{issuer},
 		Storage: storage,
@@ -288,39 +297,44 @@ func TestCleanStorageKeepsSiteFolderFilledAfterItWasListedEmpty(t *testing.T) {
 	assertCertResourceStored(t, storage, issuer, domain)
 }
 
-// A save that starts while the cleaner is deleting the empty site folder has
-// to wait until the cleaner is done, or the folder is deleted from under it
-// (issue #426).
+// trySaveStorage reports contention instead of blocking a synchronous
+// save attempted from inside the cleaner's Delete call.
+type trySaveStorage struct {
+	*FileStorage
+}
+
+var errFolderLocked = errors.New("folder locked")
+
+func (s trySaveStorage) Lock(ctx context.Context, key string) error {
+	locked, err := s.TryLock(ctx, key)
+	if err != nil {
+		return err
+	}
+	if !locked {
+		return errFolderLocked
+	}
+	return nil
+}
+
 func TestSaveCertResourceWaitsForCleanerDeletingSiteFolder(t *testing.T) {
 	ctx := context.Background()
 	const domain = "example.com"
 	storage, cfg, issuer, opts := cleanRaceSetup(t, domain)
 	certRes := testIssuedCertResource(t, issuer, domain, time.Now())
+	cfg.Storage = trySaveStorage{storage.FileStorage}
 
-	// the third listing is the one the cleaner deletes the folder on; give a
-	// save that starts right after it the time to finish if nothing holds it
-	saved := make(chan error, 1)
-	storage.nth = 3
-	storage.hook = func() {
-		go func() { saved <- cfg.saveCertResource(ctx, issuer, certRes) }()
-		select {
-		case err := <-saved:
-			saved <- err
-		case <-time.After(250 * time.Millisecond):
-		}
+	var saveErr error
+	storage.beforeDelete = func() {
+		saveErr = cfg.saveCertResource(ctx, issuer, certRes)
 	}
-
 	if err := CleanStorage(ctx, storage, opts); err != nil {
-		t.Fatalf("Expected no error cleaning storage, got: %v", err)
+		t.Fatal(err)
 	}
-
-	select {
-	case err := <-saved:
-		if err != nil {
-			t.Fatalf("Expected no error saving cert resource, got: %v", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Expected the save to finish once the cleaner was done")
+	if !errors.Is(saveErr, errFolderLocked) {
+		t.Fatalf("save during deletion returned %v, want folder lock contention", saveErr)
+	}
+	if err := cfg.saveCertResource(ctx, issuer, certRes); err != nil {
+		t.Fatalf("save after cleanup: %v", err)
 	}
 	assertCertResourceStored(t, storage, issuer, domain)
 }

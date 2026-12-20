@@ -16,6 +16,7 @@ package certmagic
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"path"
 	"regexp"
@@ -306,6 +307,23 @@ func CleanUpOwnLocks(ctx context.Context, logger *zap.Logger) {
 		}
 		delete(locks, lockKey)
 	}
+}
+
+// withStorageFolderLock serializes operations on a folder across storage
+// users. Both writers and cleaners must hold it for the entire operation,
+// including any check that the folder is empty before recursive deletion.
+func withStorageFolderLock(ctx context.Context, storage Storage, logger *zap.Logger, folder string, fn func() error) error {
+	// The complete storage path may be too long for a single lock filename.
+	lockKey := fmt.Sprintf("folder_%x", sha256.Sum256([]byte(folder)))
+	if err := acquireLock(ctx, storage, lockKey); err != nil {
+		return fmt.Errorf("locking folder %s: %w", folder, err)
+	}
+	defer func() {
+		if err := releaseLock(ctx, storage, lockKey); err != nil {
+			logger.Error("unable to unlock folder", zap.String("folder", folder), zap.Error(err))
+		}
+	}()
+	return fn()
 }
 
 func acquireLock(ctx context.Context, storage Storage, lockKey string) error {
