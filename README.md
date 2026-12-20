@@ -424,6 +424,15 @@ To do so, simply ensure that each instance is using the same Storage. That is th
 
 The default Storage is implemented using the file system, so mounting the same shared folder is sufficient (see [Storage](#storage) for more on that)! If you need an alternate Storage implementation, feel free to use one, provided that all the instances use the _same_ one. :)
 
+**Forced renewal in a cluster.** `Config.RenewManagedCertificate` saves the replacement to shared storage and updates only the calling cache. Other instances receive no notification. They can keep serving the old certificate and key for weeks.
+
+- For regularly managed certificates, each instance checks its cached certificates every 10 minutes by default (`CacheOptions.RenewCheckInterval`). When a cached certificate is due for renewal, the instance checks storage and reloads the stored certificate if it no longer needs renewal. Shortening the interval does not make instances look for replacements before renewal is due.
+- For on-demand certificates, TLS handshakes trigger the renewal check. A handshake can still receive the old certificate while renewal runs in the background.
+
+For example, without ACME Renewal Information (ARI), the default renewal window starts two thirds of the way through a certificate's lifetime. If you force renewal on day 10 of a 90-day certificate, another instance with the original cached may keep serving it until about day 60.
+
+If you need the new key in use across the fleet immediately, renew once, then reload the certificate from storage into each remaining cache (for example, by rolling restarts). Verify the certificate served by each instance. Forcing renewal separately on every instance can trigger multiple issuances.
+
 See [Storage](#storage) and the associated [pkg.go.dev](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#Storage) for more information!
 
 
