@@ -32,6 +32,14 @@ import (
 )
 
 var (
+	// ErrCertDenied indicates an explicit denial by the on-demand allowlist
+	// or a DecisionFunc that returns or wraps this error.
+	ErrCertDenied = errors.New("certificate denied")
+
+	// ErrInvalidSubject indicates that a handshake name failed IDNA conversion
+	// or did not pass SubjectQualifiesForCert.
+	ErrInvalidSubject = errors.New("subject name does not qualify for certificate")
+
 	// ErrCertNotAvailable indicates that no matching certificate is available.
 	ErrCertNotAvailable = errors.New("no certificate available")
 
@@ -493,7 +501,7 @@ func (cfg *Config) checkIfCertShouldBeObtained(ctx context.Context, name string,
 		return fmt.Errorf("not configured for on-demand certificate issuance")
 	}
 	if !SubjectQualifiesForCert(name) {
-		return fmt.Errorf("subject name does not qualify for certificate: %s", name)
+		return fmt.Errorf("%w: %s", ErrInvalidSubject, name)
 	}
 	if cfg.OnDemand != nil {
 		if cfg.OnDemand.DecisionFunc != nil {
@@ -504,7 +512,7 @@ func (cfg *Config) checkIfCertShouldBeObtained(ctx context.Context, name string,
 		}
 		if len(cfg.OnDemand.hostAllowlist) > 0 {
 			if _, ok := cfg.OnDemand.hostAllowlist[name]; !ok {
-				return fmt.Errorf("certificate for '%s' is not managed", name)
+				return fmt.Errorf("%w: certificate for '%s' is not managed", ErrCertDenied, name)
 			}
 		}
 	}
@@ -916,7 +924,7 @@ func (cfg *Config) getNameFromClientHello(hello *tls.ClientHelloInfo) (string, e
 	// should never be used in the ClientHello SNI anyway.
 	name, err := idna.Lookup.ToASCII(strings.TrimSpace(hello.ServerName))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrInvalidSubject, err)
 	}
 	if name != "" {
 		return name, nil

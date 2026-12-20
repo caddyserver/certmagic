@@ -18,6 +18,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"net"
 	"runtime"
 	"strings"
@@ -230,11 +231,31 @@ func TestHandshakeCertificateErrors(t *testing.T) {
 	if _, err := DefaultCertificateSelector(hello, nil); !errors.Is(err, ErrCertNotAvailable) {
 		t.Errorf("empty selection: got %v, want ErrCertNotAvailable", err)
 	}
-	cfg := &Config{Logger: defaultTestLogger, certCache: &Cache{}, OnDemand: &OnDemandConfig{
-		hostAllowlist: map[string]struct{}{"allowed.example.com": {}},
-	}}
-	if _, err := cfg.GetCertificate(hello); err == nil || errors.Is(err, ErrCertNotAvailable) {
-		t.Errorf("expected a distinct allowlist denial, got %v", err)
+
+	unavailable := errors.New("permission service unavailable")
+	for _, tc := range []struct {
+		name, subject     string
+		decisionErr, want error
+	}{
+		{"allowlist denial", "missing.example.com", nil, ErrCertDenied},
+		{"explicit denial", "denied.example.com", fmt.Errorf("policy: %w", ErrCertDenied), ErrCertDenied},
+		{"permission service failure", "error.example.com", unavailable, unavailable},
+		{"invalid IDNA", "bad name.example.com", nil, ErrInvalidSubject},
+		{"invalid subject", "example.com.", nil, ErrInvalidSubject},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			od := &OnDemandConfig{hostAllowlist: map[string]struct{}{"allowed.example.com": {}}}
+			if tc.decisionErr != nil {
+				od.DecisionFunc = func(context.Context, string) error { return tc.decisionErr }
+			}
+			cfg := &Config{Logger: defaultTestLogger, certCache: &Cache{}, OnDemand: od}
+			_, err := cfg.GetCertificate(&tls.ClientHelloInfo{ServerName: tc.subject})
+			for _, target := range []error{ErrCertNotAvailable, ErrCertDenied, ErrInvalidSubject, unavailable} {
+				if errors.Is(err, target) != (target == tc.want) {
+					t.Errorf("got %v, expected only %v to match, checking %v", err, tc.want, target)
+				}
+			}
+		})
 	}
 }
 
