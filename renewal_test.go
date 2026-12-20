@@ -27,6 +27,7 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -290,12 +291,13 @@ func TestRenewManagedCertificateIssuerFallback(t *testing.T) {
 type journalTestStore struct {
 	Storage
 	failRead, failWrite bool
-	polls, assets       int
+	polls               atomic.Int64
+	assets              int
 }
 
 func (s *journalTestStore) Load(ctx context.Context, key string) ([]byte, error) {
 	if key == renewalJournalKey {
-		s.polls++
+		s.polls.Add(1)
 	} else {
 		s.assets++
 		if s.failRead {
@@ -338,25 +340,33 @@ func TestRenewManagedCertificateJournal(t *testing.T) {
 		}
 	}
 	store.failRead = true
-	peer.certCache.pollRenewals(ctx)
+	if err := peer.certCache.RefreshRenewals(ctx); err == nil {
+		t.Fatal("missing reload error")
+	}
 	if !servedLeaf(t, &peer, first.ca, name).Equal(old.Leaf) {
 		t.Fatal("failed reload displaced old certificate")
 	}
 	store.failRead = false
-	peer.certCache.pollRenewals(ctx)
+	if err := peer.certCache.RefreshRenewals(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if !servedLeaf(t, &peer, first.ca, name).Equal(fresh.Leaf) {
 		t.Fatal("missed latest replacement from fallback issuer")
 	}
 	store.assets = 0
-	peer.certCache.pollRenewals(ctx)
-	if store.assets != 0 || store.polls != 3 || fallback.calls != 2 {
-		t.Fatalf("unexpected reads or issuance: %d assets, %d polls, %d issues", store.assets, store.polls, fallback.calls)
+	if err := peer.certCache.RefreshRenewals(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if store.assets != 0 || store.polls.Load() != 3 || fallback.calls != 2 {
+		t.Fatalf("unexpected reads or issuance: %d assets, %d polls, %d issues", store.assets, store.polls.Load(), fallback.calls)
 	}
 	peer.certCache.mu.Lock()
 	peer.certCache.removeCertificate(fresh)
 	peer.certCache.mu.Unlock()
-	peer.certCache.pollRenewals(ctx)
-	if store.polls != 3 {
+	if err := peer.certCache.RefreshRenewals(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if store.polls.Load() != 3 {
 		t.Fatal("still polling unused storage")
 	}
 }
@@ -417,7 +427,9 @@ func TestRenewManagedCertificateJournalTimer(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg.certCache.SetOptions(CacheOptions{GetConfigForCert: func(Certificate) (*Config, error) { return cfg, nil }})
-		cfg.certCache.pollRenewals(t.Context())
+		if err := cfg.certCache.RefreshRenewals(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		if first.hash == latest.hash || !servedLeaf(t, cfg, issuer.ca, name).Equal(latest.Leaf) {
 			t.Fatal("missed renewal by stale writer")
 		}
@@ -430,5 +442,43 @@ func TestRenewManagedCertificateJournalTimer(t *testing.T) {
 		if !servedLeaf(t, &peer, issuer.ca, name).Equal(final.Leaf) {
 			t.Fatal("on-demand peer did not refresh on timer")
 		}
+	})
+}
+
+func TestRenewManagedCertificateJournalInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(2 * lockFreshnessInterval)
+		const name = "poll.example"
+		cfg, _ := newRenewalTest(t, name)
+		store := &journalTestStore{Storage: cfg.Storage}
+		cfg.Storage = store
+		cfg.OnDemand = &OnDemandConfig{}
+		opts := CacheOptions{GetConfigForCert: func(Certificate) (*Config, error) { return cfg, nil }, Logger: defaultTestLogger, RenewalJournalPollInterval: 15 * time.Minute}
+		cfg.certCache = NewCache(opts)
+		defer cfg.certCache.Stop()
+		if _, err := cfg.CacheManagedCertificate(t.Context(), name); err != nil {
+			t.Fatal(err)
+		}
+		check := func(after time.Duration, want int64) {
+			t.Helper()
+			synctest.Wait()
+			time.Sleep(after)
+			synctest.Wait()
+			if store.polls.Load() != want {
+				t.Fatalf("after %v got %d journal reads, want %d", after, store.polls.Load(), want)
+			}
+		}
+		check(14*time.Minute, 0)
+		check(time.Minute, 1)
+		opts.RenewalJournalPollInterval = -1
+		cfg.certCache.SetOptions(opts)
+		check(time.Hour, 1)
+		if err := cfg.certCache.RefreshRenewals(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		check(time.Hour, 2)
+		opts.RenewalJournalPollInterval = time.Minute
+		cfg.certCache.SetOptions(opts)
+		check(2*time.Minute, 4)
 	})
 }

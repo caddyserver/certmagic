@@ -37,8 +37,9 @@ type RenewOptions struct {
 // managed name, including the wildcard if applicable. This method does not
 // obtain a certificate for a missing name or expand wildcard matches.
 //
-// Peers sharing storage poll for forced renewals roughly once a minute,
-// including for cached on-demand certificates. Notifications are best effort
+// Peers sharing storage poll for forced renewals roughly once a minute
+// by default, including for cached on-demand certificates. See
+// [CacheOptions.RenewalJournalPollInterval]. Notifications are best effort
 // and expire after 24 hours. A publication failure is logged and does not
 // undo renewal. Verify each peer separately for urgent key rotations.
 //

@@ -77,7 +77,9 @@ type Cache struct {
 
 	// Managed certificates per storage instance, protected by mu. Use
 	// reflect.Value for identity since Storage values need not be comparable.
-	journalStores map[reflect.Value]int
+	journalStores          map[reflect.Value]int
+	journalIntervalChanged chan struct{}
+	journalRefresh         chan struct{} // serializes scheduled and explicit refreshes
 
 	// Close this channel to cancel asset maintenance
 	stopChan chan struct{}
@@ -125,6 +127,7 @@ func NewCache(opts CacheOptions) *Cache {
 	}
 
 	c.SetOptions(opts)
+	c.journalIntervalChanged = make(chan struct{}, 1)
 
 	go c.maintainAssets(0)
 
@@ -151,7 +154,15 @@ func (certCache *Cache) SetOptions(opts CacheOptions) {
 	}
 
 	certCache.optionsMu.Lock()
+	changed := certCache.options.RenewalJournalPollInterval != opts.RenewalJournalPollInterval
 	certCache.options = opts
+	if changed {
+		// Coalesce updates. Maintenance reads the latest interval under optionsMu.
+		select {
+		case certCache.journalIntervalChanged <- struct{}{}:
+		default:
+		}
+	}
 	certCache.optionsMu.Unlock()
 }
 
@@ -165,8 +176,7 @@ func (certCache *Cache) Stop() {
 }
 
 // CacheOptions is used to configure certificate caches.
-// Once a cache has been created with certain options,
-// those settings cannot be changed.
+// RenewCheckInterval and OCSPCheckInterval take effect at cache creation.
 type CacheOptions struct {
 	// REQUIRED. A function that returns a configuration
 	// used for managing a certificate, or for accessing
@@ -194,6 +204,12 @@ type CacheOptions struct {
 	// How often to check certificates for renewal;
 	// if unset, DefaultRenewCheckInterval will be used.
 	RenewCheckInterval time.Duration
+
+	// How often to read the forced renewal journal from each active storage
+	// instance. Zero uses a randomized interval of 60–70 seconds. A negative
+	// value disables polling without disabling publication. Notices expire
+	// after 24 hours. SetOptions can change this interval on a running cache.
+	RenewalJournalPollInterval time.Duration
 
 	// Maximum number of certificates to allow in the cache.
 	// If reached, certificates will be randomly evicted to

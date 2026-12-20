@@ -23,8 +23,6 @@ import (
 	"reflect"
 	"slices"
 	"time"
-
-	"go.uber.org/zap"
 )
 
 const renewalJournalKey = "maintenance/renewals.json"
@@ -94,10 +92,29 @@ func (cfg *Config) publishRenewal(ctx context.Context, name string, r *managedRe
 	})
 }
 
-// Snapshot just the stores. Never hold the cache lock during storage I/O.
-func (c *Cache) pollRenewals(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+// RefreshRenewals checks shared storage for recent forced renewals and
+// reloads matching certificates in this cache, even if polling is disabled.
+// It never requests issuance. It returns combined errors for failed reads
+// and reloads, leaving those certificates in place. Success does not imply
+// that a particular renewal was published or is still in the journal.
+func (c *Cache) RefreshRenewals(ctx context.Context) error {
+	c.mu.Lock()
+	if c.journalRefresh == nil {
+		c.journalRefresh = make(chan struct{}, 1)
+	}
+	gate := c.journalRefresh
+	c.mu.Unlock()
+	select {
+	case gate <- struct{}{}:
+		defer func() { <-gate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var errs []error
+	// Snapshot just the stores. Never hold the cache lock during storage I/O.
 	c.mu.RLock()
 	stores := make([]reflect.Value, 0, len(c.journalStores))
 	for s := range c.journalStores {
@@ -107,12 +124,12 @@ func (c *Cache) pollRenewals(ctx context.Context) {
 	for _, s := range stores {
 		j, err := readRenewals(ctx, s.Interface().(Storage))
 		if err != nil {
-			c.logger.Warn("reading renewal journal", zap.Error(err))
+			errs = append(errs, fmt.Errorf("reading renewal journal: %w", err))
 			continue
 		}
 		for hash, n := range j {
 			if ctx.Err() != nil {
-				return
+				return errors.Join(append(errs, ctx.Err())...)
 			}
 			if time.Since(n.Time) > 24*time.Hour {
 				continue
@@ -124,10 +141,11 @@ func (c *Cache) pollRenewals(ctx context.Context) {
 				continue
 			}
 			if err := c.applyRenewal(ctx, old, n); err != nil {
-				c.logger.Warn("reloading forced renewal; will retry", zap.String("identifier", n.Name), zap.Error(err))
+				errs = append(errs, fmt.Errorf("reloading forced renewal for %q: %w", n.Name, err))
 			}
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func (c *Cache) applyRenewal(ctx context.Context, old Certificate, n renewalNotice) error {
