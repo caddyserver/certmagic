@@ -149,7 +149,7 @@ func (certCache *Cache) RenewManagedCertificates(ctx context.Context) error {
 				storedCertNeedsRenew, err := cfg.managedCertInStorageNeedsRenewal(ctx, cert)
 				if err != nil {
 					// hmm, weird, but not a big deal, maybe it was deleted or something
-					log.Warn("error while checking if stored certificate is also expiring soon",
+					log.Warn("error checking whether stored certificate needs renewal",
 						zap.Strings("identifiers", cert.Names),
 						zap.Error(err))
 				} else if !storedCertNeedsRenew {
@@ -191,7 +191,7 @@ func (certCache *Cache) RenewManagedCertificates(ctx context.Context) error {
 	// Reload certificates that merely need to be updated in memory
 	for _, oldCert := range reloadQueue {
 		timeLeft := expiresAt(oldCert.Leaf).Sub(time.Now().UTC())
-		log.Info("certificate expires soon, but is already renewed in storage; reloading stored certificate",
+		log.Info("certificate is due for renewal, but is already renewed in storage; reloading stored certificate",
 			zap.Strings("identifiers", oldCert.Names),
 			zap.Duration("remaining", timeLeft))
 
@@ -248,13 +248,13 @@ func (certCache *Cache) queueRenewalTask(ctx context.Context, oldCert Certificat
 	// would cause a new attempt on every single maintenance tick, which is
 	// exactly the hammering that retryIntervals exists to avoid.
 	if !renewalRetrySchedule.readyFor(jobName) {
-		log.Debug("certificate expires soon, but renewal already failed recently; waiting for backoff before retrying",
+		log.Debug("certificate is due for renewal, but renewal already failed recently; waiting for backoff before retrying",
 			zap.Strings("identifiers", oldCert.Names))
 		return nil
 	}
 
 	timeLeft := expiresAt(oldCert.Leaf).Sub(time.Now().UTC())
-	log.Info("certificate expires soon; queuing for renewal",
+	log.Info("queueing certificate for renewal",
 		zap.Strings("identifiers", oldCert.Names),
 		zap.Duration("remaining", timeLeft))
 

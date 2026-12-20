@@ -74,13 +74,13 @@ func (cert Certificate) Empty() bool {
 // Hash returns a checksum of the certificate chain's DER-encoded bytes.
 func (cert Certificate) Hash() string { return cert.hash }
 
-// NeedsRenewal returns true if the certificate is expiring
-// soon (according to ARI and/or cfg) or has expired.
+// NeedsRenewal reports whether renewal is due according to ARI,
+// the certificate lifetime, or [Config.RenewAt].
 func (cert Certificate) NeedsRenewal(cfg *Config) bool {
 	return cfg.certNeedsRenewal(cert.Leaf, cert.ari, true)
 }
 
-// certNeedsRenewal consults ACME Renewal Info (ARI) and certificate expiration to determine
+// certNeedsRenewal consults ARI, expiration, and the configured schedule to determine
 // whether the leaf certificate needs to be renewed yet. If true is returned, the certificate
 // should be renewed as soon as possible. The reasoning for a true return value is logged
 // unless emitLogs is false; this can be useful to suppress noisy logs in the case where you
@@ -173,7 +173,7 @@ func (cfg *Config) certNeedsRenewal(leaf *x509.Certificate, ari acme.RenewalInfo
 		return true
 	}
 
-	// finally, if the certificate is expiring imminently, always attempt a renewal;
+	// if the certificate is expiring imminently, always attempt a renewal;
 	// we check both a (very low) lifetime ratio and also a strict difference between
 	// the time until expiration and the interval at which we run the standard maintenance
 	// routine to check for renewals, to accommodate both exceptionally long and short
@@ -185,6 +185,13 @@ func (cfg *Config) certNeedsRenewal(leaf *x509.Certificate, ari acme.RenewalInfo
 		return true
 	}
 
+	// An application can advance renewal without delaying the usual checks.
+	if cfg.RenewAt != nil {
+		if at := cfg.RenewAt(leaf); !at.IsZero() && !time.Now().Before(at) {
+			logger.Info("certificate due for early renewal", zap.Time("renew_at", at))
+			return true
+		}
+	}
 	return false
 }
 

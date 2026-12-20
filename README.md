@@ -65,6 +65,7 @@ CertMagic - Automatic HTTPS using Let's Encrypt
 		- [Advanced use](#advanced-use)
 		- [Choosing an issuer during a TLS handshake](#choosing-an-issuer-during-a-tls-handshake)
 			- [Different issuers for DNS names and IP addresses](#different-issuers-for-dns-names-and-ip-addresses)
+		- [Staggering key rotation](#staggering-key-rotation)
 	- [Wildcard Certificates](#wildcard-certificates)
 	- [Behind a load balancer (or in a cluster)](#behind-a-load-balancer-or-in-a-cluster)
 - [The ACME Challenges](#the-acme-challenges)
@@ -380,6 +381,34 @@ A shared cache can serve a matching certificate that another config loaded. A ca
 Both configs can enable on-demand TLS. Give each its own issuer list and permission check, then route by `certmagic.SubjectIsIP(name)` instead of matching the service zone. You can use different issuer types for each list.
 
 Clients connecting by IP often omit SNI. Replace the empty-SNI rejection above with an explicit policy for the listener. If the connection's local address represents the intended certificate IP, route an empty SNI to the IP config with `DefaultServerName` unset. CertMagic can then use the local IP. Behind a proxy or NAT, that address may be private or unrelated to the public endpoint. Only authorize IPs your application is configured to serve.
+
+
+#### Staggering key rotation
+
+To migrate P-256 certificates to P-384 over three days, choose a fixed UTC start in the future and use the same value across the cluster. Hashing each public key gives it a stable offset across checks and restarts.
+
+Set these defaults before creating any configs. If you use separate configs, apply the policy to the one returned by `GetConfigForCert` as well as the one used for handshakes.
+
+```go
+start := time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC) // replace with your rollout date
+const rollout = 3 * 24 * time.Hour
+
+certmagic.Default.KeySource = certmagic.StandardKeyGenerator{KeyType: certmagic.P384}
+certmagic.Default.ReusePrivateKeys = false
+certmagic.Default.RenewAt = func(leaf *x509.Certificate) time.Time {
+	key, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+	if !ok || key.Curve != elliptic.P256() {
+		return time.Time{}
+	}
+	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	offset := binary.BigEndian.Uint64(sum[:8]) % uint64(rollout)
+	return start.Add(time.Duration(offset))
+}
+```
+
+This example uses `crypto/ecdsa`, `crypto/elliptic`, `crypto/sha256`, `crypto/x509`, `encoding/binary`, and `time`. Leave key reuse disabled on each config so renewal generates a new key. The P-384 replacement no longer matches the policy.
+
+CertMagic checks the schedule during regular maintenance or, for on-demand certificates, when a client connects. Idle names may rotate later. ARI and expiration can still trigger earlier renewal. The spread is approximate. A start more than three days in the past makes all remaining P-256 certificates eligible immediately.
 
 
 ### Wildcard certificates
