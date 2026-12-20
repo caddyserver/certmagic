@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -81,18 +82,10 @@ func TestGetCertificate(t *testing.T) {
 		t.Errorf("Got wrong certificate, expected wildcard: %v", cert)
 	}
 
-	// When cache is NOT empty but there's no SNI
-	if _, err := cfg.GetCertificate(helloNoSNI); err == nil {
-		t.Errorf("Expected TLS allert when no SNI and no DefaultServerName, but got: %v", err)
-	} else {
-		if !errors.Is(err, ErrCertNotAvailable) {
-			t.Errorf("Expected ErrCertNotAvailable, got: %v", err)
+	for _, h := range []*tls.ClientHelloInfo{helloNoSNI, helloNoMatch} {
+		if _, err := cfg.GetCertificate(h); !errors.Is(err, ErrCertNotAvailable) {
+			t.Errorf("SNI %q: expected ErrCertNotAvailable, got %v", h.ServerName, err)
 		}
-	}
-
-	// When no certificate matches, raise an alert
-	if _, err := cfg.GetCertificate(helloNoMatch); err == nil {
-		t.Errorf("Expected an error when no certificate matched the SNI, got: %v", err)
 	}
 
 	// When default SNI is set and SNI is missing, retrieve default cert
@@ -230,4 +223,52 @@ func TestGetCertDuringHandshakeWaiterErrorPropagation(t *testing.T) {
 	if got := decisionCalls.Load(); got != 1 {
 		t.Errorf("expected exactly 1 decision-func call (leader only), got %d", got)
 	}
+}
+
+func TestHandshakeCertificateErrors(t *testing.T) {
+	hello := &tls.ClientHelloInfo{ServerName: "missing.example.com"}
+	if _, err := DefaultCertificateSelector(hello, nil); !errors.Is(err, ErrCertNotAvailable) {
+		t.Errorf("empty selection: got %v, want ErrCertNotAvailable", err)
+	}
+	cfg := &Config{Logger: defaultTestLogger, certCache: &Cache{}, OnDemand: &OnDemandConfig{
+		hostAllowlist: map[string]struct{}{"allowed.example.com": {}},
+	}}
+	if _, err := cfg.GetCertificate(hello); err == nil || errors.Is(err, ErrCertNotAvailable) {
+		t.Errorf("expected a distinct allowlist denial, got %v", err)
+	}
+}
+
+func TestHandshakeCertificateTimeouts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const name = "timeout.example.com"
+		hello := &tls.ClientHelloInfo{ServerName: name}
+		cfg := &Config{Logger: defaultTestLogger, certCache: &Cache{}}
+		ctx := t.Context()
+
+		// Simulate in-flight operations that never finish.
+		certLoadWaitChansMu.Lock()
+		certLoadWaitChans[name] = &certLoadWaiter{done: make(chan struct{})}
+		certLoadWaitChansMu.Unlock()
+		obtainCertWaitChansMu.Lock()
+		obtainCertWaitChans[name] = make(chan struct{})
+		obtainCertWaitChansMu.Unlock()
+		defer func() {
+			certLoadWaitChansMu.Lock()
+			delete(certLoadWaitChans, name)
+			certLoadWaitChansMu.Unlock()
+			obtainCertWaitChansMu.Lock()
+			delete(obtainCertWaitChans, name)
+			obtainCertWaitChansMu.Unlock()
+		}()
+
+		if _, err := cfg.getCertDuringHandshake(ctx, hello, true); !errors.Is(err, ErrCertTimeout) {
+			t.Errorf("load: got %v, want ErrCertTimeout", err)
+		}
+		if _, err := cfg.obtainOnDemandCertificate(ctx, hello); !errors.Is(err, ErrCertTimeout) {
+			t.Errorf("obtain: got %v, want ErrCertTimeout", err)
+		}
+		if _, err := cfg.renewDynamicCertificate(ctx, hello, Certificate{}); !errors.Is(err, ErrCertTimeout) {
+			t.Errorf("renew: got %v, want ErrCertTimeout", err)
+		}
+	})
 }

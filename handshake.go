@@ -32,10 +32,12 @@ import (
 )
 
 var (
-	// ErrCertNotAvailable is returned when no certificates are available for given name.
-	ErrCertNotAvailable = errors.New("no certificates available")
-	// ErrCertTimeout is returned when obtaining a certificate times out.
-	ErrCertTimeout = errors.New("certificate timeout")
+	// ErrCertNotAvailable indicates that no matching certificate is available.
+	ErrCertNotAvailable = errors.New("no certificate available")
+
+	// ErrCertTimeout indicates that a handshake timed out waiting for another
+	// goroutine to load, obtain, or renew a certificate.
+	ErrCertTimeout = errors.New("timed out waiting")
 )
 
 // GetCertificate gets a certificate to satisfy clientHello. In getting
@@ -317,7 +319,7 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 		timeout := time.NewTimer(2 * time.Minute)
 		select {
 		case <-timeout.C:
-			return Certificate{}, fmt.Errorf("%w: timed out waiting to load certificate for %s", ErrCertTimeout, name)
+			return Certificate{}, fmt.Errorf("%w to load certificate for %s", ErrCertTimeout, name)
 		case <-ctx.Done():
 			timeout.Stop()
 			return Certificate{}, ctx.Err()
@@ -427,7 +429,7 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 		zap.Bool("load_or_obtain_if_necessary", loadOrObtainIfNecessary),
 		zap.Bool("on_demand", cfg.OnDemand != nil))
 
-	return Certificate{}, fmt.Errorf("%w: name: %s", ErrCertNotAvailable, name)
+	return Certificate{}, fmt.Errorf("%w for '%s'", ErrCertNotAvailable, name)
 }
 
 // loadCertFromStorage loads the certificate for name from storage and maintains it
@@ -502,7 +504,7 @@ func (cfg *Config) checkIfCertShouldBeObtained(ctx context.Context, name string,
 		}
 		if len(cfg.OnDemand.hostAllowlist) > 0 {
 			if _, ok := cfg.OnDemand.hostAllowlist[name]; !ok {
-				return fmt.Errorf("%w: certificate for '%s' is not managed", ErrCertNotAvailable, name)
+				return fmt.Errorf("certificate for '%s' is not managed", name)
 			}
 		}
 	}
@@ -537,7 +539,7 @@ func (cfg *Config) obtainOnDemandCertificate(ctx context.Context, hello *tls.Cli
 		timeout := time.NewTimer(2 * time.Minute)
 		select {
 		case <-timeout.C:
-			return Certificate{}, fmt.Errorf("%w: timed out waiting to obtain certificate for %s", ErrCertTimeout, name)
+			return Certificate{}, fmt.Errorf("%w to obtain certificate for %s", ErrCertTimeout, name)
 		case <-wait:
 			timeout.Stop()
 		}
@@ -737,7 +739,7 @@ func (cfg *Config) renewDynamicCertificate(ctx context.Context, hello *tls.Clien
 		timeout := time.NewTimer(2 * time.Minute)
 		select {
 		case <-timeout.C:
-			return Certificate{}, fmt.Errorf("timed out waiting for certificate renewal of %s", name)
+			return Certificate{}, fmt.Errorf("%w for certificate renewal of %s", ErrCertTimeout, name)
 		case <-wait:
 			timeout.Stop()
 		}
