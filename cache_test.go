@@ -17,6 +17,7 @@ package certmagic
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"sync"
 	"testing"
 	"time"
 )
@@ -92,4 +93,61 @@ func TestEarliestManagedExpiration(t *testing.T) {
 	check(expiresAt(later.Leaf), true)
 	c.Remove([]string{later.hash, renewed.hash})
 	check(time.Time{}, false)
+}
+
+func TestEarliestManagedExpirationInvalidation(t *testing.T) {
+	c := NewCache(CacheOptions{GetConfigForCert: func(Certificate) (*Config, error) { return new(Config), nil }})
+	defer c.Stop()
+
+	first := Certificate{hash: "first", managed: true, Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: time.Now()}}}
+	tied := first
+	tied.hash = "tied"
+	later := Certificate{hash: "later", managed: true, Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: first.Leaf.NotAfter.Add(time.Hour)}}}
+	c.cacheCertificate(first)
+	c.cacheCertificate(tied)
+	c.cacheCertificate(later)
+	c.Remove([]string{later.hash})
+	if c.expiryDirty {
+		t.Fatal("removing a later certificate invalidated the minimum")
+	}
+	c.Remove([]string{first.hash})
+	c.cacheCertificate(later)
+	if !c.expiryDirty {
+		t.Fatal("expected a deferred scan after removing the minimum")
+	}
+	for range 2 {
+		if got, ok := c.EarliestManagedExpiration(); !ok || !got.Equal(expiresAt(tied.Leaf)) || c.expiryDirty {
+			t.Fatalf("expected remaining tied expiration to be cached, got %v, %v", got, ok)
+		}
+	}
+}
+
+func TestEarliestManagedExpirationConcurrentEviction(t *testing.T) {
+	c := NewCache(CacheOptions{Capacity: 1, GetConfigForCert: func(Certificate) (*Config, error) { return new(Config), nil }})
+	defer c.Stop()
+	a := Certificate{hash: "a", managed: true, Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: time.Now()}}}
+	b := Certificate{hash: "b", managed: true, Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: a.Leaf.NotAfter.Add(time.Hour)}}}
+	c.cacheCertificate(a)
+	c.cacheCertificate(b)
+	if got, ok := c.EarliestManagedExpiration(); !ok || !got.Equal(expiresAt(b.Leaf)) {
+		t.Fatalf("expected expiration of b after evicting a, got %v, %v", got, ok)
+	}
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			for range 500 {
+				got, ok := c.EarliestManagedExpiration()
+				if !ok || (!got.Equal(expiresAt(a.Leaf)) && !got.Equal(expiresAt(b.Leaf))) {
+					t.Errorf("unexpected expiration during eviction: %v, %v", got, ok)
+					return
+				}
+			}
+		})
+	}
+	for range 100 {
+		c.cacheCertificate(a)
+		c.cacheCertificate(b)
+	}
+	wg.Wait()
 }
