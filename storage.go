@@ -96,12 +96,11 @@ type Storage interface {
 	// and there was no error checking.
 	Exists(ctx context.Context, key string) bool
 
-	// List returns all keys in the given path.
-	//
-	// If recursive is true, non-terminal keys
-	// will be enumerated (i.e. "directories"
-	// should be walked); otherwise, only keys
-	// prefixed exactly by prefix will be listed.
+	// List returns the full keys of files and directories directly
+	// under path. If recursive is true, it also includes their descendants.
+	// For example, given files "dir/k1" and "dir/k/2", listing "dir"
+	// returns "dir/k1" and "dir/k". A recursive listing also includes
+	// "dir/k/2". The order is unspecified.
 	List(ctx context.Context, path string, recursive bool) ([]string, error)
 
 	// Stat returns information about key.

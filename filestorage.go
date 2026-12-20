@@ -137,7 +137,7 @@ func (s *FileStorage) List(ctx context.Context, prefix string, recursive bool) (
 		if err != nil {
 			return fmt.Errorf("%s: could not make path relative: %v", fpath, err)
 		}
-		keys = append(keys, path.Join(prefix, suffix))
+		keys = append(keys, path.Join(prefix, filepath.ToSlash(suffix)))
 
 		if !recursive && info.IsDir() {
 			return filepath.SkipDir
