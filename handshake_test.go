@@ -119,84 +119,99 @@ func TestGetCertificate(t *testing.T) {
 	}
 }
 
-func TestGetCertDuringHandshakeExpiredWildcardCacheObtainsExact(t *testing.T) {
-	const (
-		wildcardName = "*.example.com"
-		serverName   = "test.example.com"
-	)
+func TestGetCertDuringHandshakeWildcard(t *testing.T) {
+	const wildcardName, serverName = "*.example.com", "test.example.com"
+	for _, tc := range []struct {
+		name                             string
+		cached, valid, storedExact, deny bool
+		wantName                         string
+		wantIssued                       int32
+	}{
+		{name: "expired in cache", cached: true, wantName: serverName, wantIssued: 1},
+		{name: "expired in storage", wantName: serverName, wantIssued: 1},
+		{name: "exact in storage", cached: true, storedExact: true, wantName: serverName},
+		{name: "valid in cache", cached: true, valid: true, wantName: wildcardName},
+		{name: "valid in storage", valid: true, wantName: wildcardName},
+		{name: "issuance denied", cached: true, deny: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			certCache := &Cache{
+				cache:      make(map[string]Certificate),
+				cacheIndex: make(map[string][]string),
+				logger:     defaultTestLogger,
+			}
 
-	ctx := context.Background()
-	certCache := &Cache{
-		cache:      make(map[string]Certificate),
-		cacheIndex: make(map[string][]string),
-		logger:     defaultTestLogger,
-	}
+			issuer := &handshakeTestIssuer{t: t}
+			cfg := newWithCache(certCache, Config{
+				Issuers:  []Issuer{issuer},
+				Storage:  &FileStorage{Path: t.TempDir()},
+				Logger:   defaultTestLogger,
+				OnDemand: &OnDemandConfig{},
+				OCSP:     OCSPConfig{DisableStapling: true},
+			})
+			certCache.options = CacheOptions{
+				GetConfigForCert:   func(Certificate) (*Config, error) { return cfg, nil },
+				RenewCheckInterval: DefaultRenewCheckInterval,
+				OCSPCheckInterval:  DefaultOCSPCheckInterval,
+				Logger:             defaultTestLogger,
+			}
 
-	issuer := &handshakeTestIssuer{t: t}
-	cfg := newWithCache(certCache, Config{
-		Issuers:  []Issuer{issuer},
-		Storage:  &FileStorage{Path: t.TempDir()},
-		Logger:   defaultTestLogger,
-		OnDemand: &OnDemandConfig{},
-		OCSP:     OCSPConfig{DisableStapling: true},
-	})
-	certCache.options = CacheOptions{
-		GetConfigForCert:   func(Certificate) (*Config, error) { return cfg, nil },
-		RenewCheckInterval: DefaultRenewCheckInterval,
-		OCSPCheckInterval:  DefaultOCSPCheckInterval,
-		Logger:             defaultTestLogger,
-	}
+			now := time.Now()
+			save := func(name string, valid bool) {
+				t.Helper()
+				key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				keyPEM, err := PEMEncodePrivateKey(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				expiry := now.Add(-2 * time.Hour)
+				if valid {
+					expiry = now.Add(24 * time.Hour)
+				}
+				if err := cfg.saveCertResource(ctx, issuer, CertificateResource{
+					SANs:           []string{name},
+					CertificatePEM: mustIssueCertificateForPublicKey(t, key.Public(), []string{name}, now.Add(-4*time.Hour), expiry),
+					PrivateKeyPEM:  keyPEM,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			save(wildcardName, tc.valid)
+			if tc.cached {
+				if _, err := cfg.CacheManagedCertificate(ctx, wildcardName); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.storedExact {
+				save(serverName, true)
+			}
 
-	now := time.Now()
-	wildcardKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generating wildcard key: %v", err)
-	}
-	wildcardCertPEM := mustIssueCertificateForPublicKey(t, wildcardKey.Public(), []string{wildcardName}, now.Add(-4*time.Hour), now.Add(-2*time.Hour))
-	wildcardKeyPEM, err := PEMEncodePrivateKey(wildcardKey)
-	if err != nil {
-		t.Fatalf("encoding wildcard private key: %v", err)
-	}
-
-	err = cfg.saveCertResource(ctx, issuer, CertificateResource{
-		SANs:           []string{wildcardName},
-		CertificatePEM: wildcardCertPEM,
-		PrivateKeyPEM:  wildcardKeyPEM,
-	})
-	if err != nil {
-		t.Fatalf("saving wildcard certificate resource: %v", err)
-	}
-
-	wildcardCert, err := cfg.CacheManagedCertificate(ctx, wildcardName)
-	if err != nil {
-		t.Fatalf("caching wildcard certificate: %v", err)
-	}
-	if !wildcardCert.Expired() {
-		t.Fatalf("test wildcard certificate should be expired")
-	}
-
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("creating listener: %v", err)
-	}
-	defer l.Close()
-	conn, err := net.Dial("tcp", l.Addr().String())
-	if err != nil {
-		t.Fatalf("creating connection: %v", err)
-	}
-	defer conn.Close()
-
-	hello := &tls.ClientHelloInfo{ServerName: serverName, Conn: conn}
-	cert, err := cfg.getCertDuringHandshake(ctx, hello, true)
-	if err != nil {
-		t.Fatalf("getting certificate during handshake: %v", err)
-	}
-
-	if got := cert.Names[0]; got != serverName {
-		t.Fatalf("expected exact certificate for %s, got %s", serverName, got)
-	}
-	if got := issuer.issued.Load(); got != 1 {
-		t.Fatalf("expected exact certificate to be issued once, got %d", got)
+			denied := errors.New("issuance denied")
+			if tc.deny {
+				cfg.OnDemand.DecisionFunc = func(context.Context, string) error { return denied }
+			}
+			hello := &tls.ClientHelloInfo{ServerName: serverName}
+			cert, err := cfg.getCertDuringHandshake(ctx, hello, true)
+			if tc.deny {
+				if !errors.Is(err, denied) || issuer.issued.Load() != 0 {
+					t.Fatalf("expected denial without issuance, got err=%v, issued=%d", err, issuer.issued.Load())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cert.Names) != 1 || cert.Names[0] != tc.wantName || cert.Expired() {
+				t.Fatalf("got %v, expired=%v; want valid %s", cert.Names, cert.Expired(), tc.wantName)
+			}
+			if got := issuer.issued.Load(); got != tc.wantIssued {
+				t.Fatalf("issued %d times, want %d", got, tc.wantIssued)
+			}
+		})
 	}
 }
 
