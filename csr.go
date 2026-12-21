@@ -50,7 +50,9 @@ type CSRConfig struct {
 func (cfg *Config) csrForIssuer(ctx context.Context, issuer Issuer, name string, key crypto.PrivateKey, original *x509.CertificateRequest) (*x509.CertificateRequest, error) {
 	customizer, ok := issuer.(CSRCustomizer)
 	if !ok {
-		// ZeroSSL's API requires a CommonName distinct from the SANs.
+		// HACK: ZeroSSL's API requires the CommonName to be omitted from the SANs.
+		// CSRCustomizer preserves the SAN extension, so regenerate the CSR
+		// to move the name into the CommonName when it fits.
 		if issuer.IssuerKey() == zerosslIssuerKey {
 			return cfg.generateCSR(key, []string{name}, true)
 		}
