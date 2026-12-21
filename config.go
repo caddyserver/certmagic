@@ -616,16 +616,16 @@ func (cfg *Config) renewLockLease(ctx context.Context, storage Storage, lockKey 
 // It DOES NOT load the certificate into the in-memory cache. This method
 // is a no-op if storage already has a certificate for name.
 func (cfg *Config) ObtainCertSync(ctx context.Context, name string) error {
-	return cfg.obtainCert(ctx, name, false, true)
+	return cfg.obtainCert(ctx, name, true)
 }
 
 // ObtainCertAsync is the same as ObtainCertSync(), except it runs in the
 // background; i.e. non-interactively, and with retries if it fails.
 func (cfg *Config) ObtainCertAsync(ctx context.Context, name string) error {
-	return cfg.obtainCert(ctx, name, true, false)
+	return cfg.obtainCert(ctx, name, false)
 }
 
-func (cfg *Config) obtainCert(ctx context.Context, name string, retry, interactive bool) error {
+func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool) error {
 	if len(cfg.Issuers) == 0 {
 		return fmt.Errorf("no issuers configured; impossible to obtain or check for existing certificate in storage")
 	}
@@ -665,9 +665,11 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, retry, interacti
 	}()
 	log.Info("lock acquired", zap.String("identifier", name))
 
-	return cfg.obtainCertWithLock(ctx, log, name, lockKey, retry, interactive)
+	return cfg.obtainCertWithLock(ctx, log, name, lockKey, !interactive, interactive)
 }
 
+// obtainCertWithLock obtains a certificate while the caller holds the
+// issuance lock. A renewal fallback must preserve the caller's retry policy.
 func (cfg *Config) obtainCertWithLock(ctx context.Context, log *zap.Logger, name, lockKey string, retry, interactive bool) error {
 	var err error
 	f := func(ctx context.Context) error {
@@ -930,25 +932,6 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 
 	name = cfg.transformSubject(ctx, log, name)
 
-	// If the certificate's resources are not in storage for any of the
-	// currently-configured issuers, there is nothing to renew: renewal reuses
-	// the stored certificate resource (to reuse the private key and to check
-	// whether renewal is still needed), so a missing resource can never be
-	// loaded and renewal would fail on every attempt until the certificate
-	// expires. This commonly happens when the issuer is changed (e.g. a
-	// different ACME CA) between config reloads while the previously-obtained
-	// certificate remains cached: the cached certificate belongs to an issuer
-	// that is no longer configured, so its resources live under a storage path
-	// that none of the current issuers will look at. In that case, obtain a
-	// fresh certificate from the currently-configured issuer(s) instead of
-	// retrying a renewal that can never succeed.
-	// See https://github.com/caddyserver/caddy/issues/6732
-	if !cfg.storageHasCertResourcesAnyIssuer(ctx, name) {
-		log.Info("certificate resources not found in storage for any configured issuer (issuer may have changed); obtaining a new certificate instead of renewing",
-			zap.String("identifier", name))
-		return cfg.obtainCert(ctx, name, retry, interactive)
-	}
-
 	// ensure storage is writeable and readable
 	// TODO: this is not necessary every time; should only perform check once every so often for each storage, which may require some global state...
 	err := cfg.checkStorage(ctx)
@@ -992,10 +975,9 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 		// so read storage to see if another instance already renewed this
 		certRes, err := cfg.loadCertResourceAnyIssuer(ctx, name, cfg.groundTruthStorage())
 		if err != nil {
-			// If storage cleanup or another instance deleted the expired
-			// certificate assets after our pre-lock check, stop retrying
-			// renewal and fall back to obtaining a fresh certificate under
-			// the same held lock.
+			// Cleanup may have removed the assets, or the issuer may have
+			// changed (caddy#6732). Decide under the issuance lock so that
+			// a pre-lock existence check cannot race with cleanup.
 			if errors.Is(err, fs.ErrNotExist) {
 				missingInStorage = true
 				return ErrNoRetry{err}
@@ -1171,9 +1153,6 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 		err = f(ctx)
 	}
 	if missingInStorage {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
 		log.Info("certificate resources not found in storage while renewing (may have been cleaned up); obtaining a new certificate instead",
 			zap.String("identifier", name))
 		return cfg.obtainCertWithLock(ctx, cfg.Logger.Named("obtain"), name, lockKey, retry, interactive)
