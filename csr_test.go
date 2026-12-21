@@ -60,6 +60,10 @@ func (iss *csrTestIssuer) Issue(_ context.Context, csr *x509.CertificateRequest)
 		NotAfter:       time.Now().Add(24 * time.Hour),
 		ExtKeyUsage:    []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
+	// ZeroSSL puts the requested CommonName in the issued certificate's SANs.
+	if iss.id == zerosslIssuerKey && csr.Subject.CommonName != "" {
+		leaf.DNSNames = []string{csr.Subject.CommonName}
+	}
 	parent := &x509.Certificate{Subject: pkix.Name{CommonName: "Test CA"}}
 	der, err := x509.CreateCertificate(rand.Reader, leaf, parent, csr.PublicKey, ca)
 	if err != nil {
@@ -208,5 +212,35 @@ func TestCSRCustomizerRejectsConflicts(t *testing.T) {
 				t.Fatalf("expected rejection before issuance, got %v", err)
 			}
 		})
+	}
+}
+
+func TestZeroSSLCSR(t *testing.T) {
+	const name = "example.com"
+	issuer := &csrTestIssuer{id: (&ZeroSSLIssuer{}).IssuerKey()}
+	cfg := newWithCache(new(Cache), Config{
+		Storage: &FileStorage{Path: t.TempDir()},
+		Issuers: []Issuer{issuer},
+		Logger:  defaultTestLogger,
+	})
+	if err := cfg.ObtainCertSync(t.Context(), name); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.RenewCertSync(t.Context(), name, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(issuer.requests) != 2 {
+		t.Fatalf("got %d requests, want issuance and renewal", len(issuer.requests))
+	}
+	for i, phase := range []string{"issuance", "renewal"} {
+		req := issuer.requests[i]
+		if req.Subject.CommonName != name {
+			t.Errorf("%s: got CommonName %q, want %q", phase, req.Subject.CommonName, name)
+		}
+		for _, ext := range req.Extensions {
+			if ext.Id.Equal(asn1.ObjectIdentifier{2, 5, 29, 17}) {
+				t.Errorf("%s: unexpected SAN extension in ZeroSSL CSR", phase)
+			}
+		}
 	}
 }
