@@ -102,7 +102,7 @@ func (s *FileStorage) Load(_ context.Context, key string) ([]byte, error) {
 	// i believe it's possible for the read call to error but still return bytes, in event of something like a shortread?
 	// therefore, i think it's appropriate to not return any bytes to avoid downstream users of the package erroniously believing that
 	// bytes read + error is a valid response (it should not be)
-	xs, err := os.ReadFile(s.Filename(key))
+	xs, err := atomicfile.ReadFile(s.Filename(key))
 	if err != nil {
 		return nil, err
 	}
