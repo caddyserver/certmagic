@@ -425,7 +425,6 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 			// By this point, we need to ask the CA for a certificate
 			return cfg.obtainOnDemandCertificate(ctx, hello)
 		}
-		return loadedCert, nil
 	}
 
 	// Fall back to another certificate if there is one (either DefaultServerName or FallbackServerName)
@@ -565,6 +564,17 @@ func (cfg *Config) checkIfCertShouldBeObtained(ctx context.Context, name string,
 	return nil
 }
 
+// getCertAfterWaiting returns the certificate that another goroutine just obtained
+// or renewed. If it's not in the cache, load it here instead of starting over with
+// getCertDuringHandshake: others may be waiting for this goroutine to load that
+// certificate, so it would end up waiting for itself.
+func (cfg *Config) getCertAfterWaiting(ctx context.Context, logger *zap.Logger, hello *tls.ClientHelloInfo) (Certificate, error) {
+	if cert, matched, _ := cfg.getCertificateFromCache(hello); matched {
+		return cert, nil
+	}
+	return cfg.loadCertFromStorage(ctx, logger, hello)
+}
+
 // obtainOnDemandCertificate obtains a certificate for hello.
 // If another goroutine has already started obtaining a cert for
 // hello, it will wait and use what the other goroutine obtained.
@@ -598,9 +608,7 @@ func (cfg *Config) obtainOnDemandCertificate(ctx context.Context, hello *tls.Cli
 			timeout.Stop()
 		}
 
-		// it should now be loaded in the cache, ready to go; if not,
-		// the goroutine in charge of that probably had an error
-		return cfg.getCertDuringHandshake(ctx, hello, false)
+		return cfg.getCertAfterWaiting(ctx, log, hello)
 	}
 
 	// looks like it's up to us to do all the work and obtain the cert.
@@ -802,9 +810,7 @@ func (cfg *Config) renewDynamicCertificate(ctx context.Context, hello *tls.Clien
 			timeout.Stop()
 		}
 
-		// it should now be loaded in the cache, ready to go; if not,
-		// the goroutine in charge of that probably had an error
-		return cfg.getCertDuringHandshake(ctx, hello, false)
+		return cfg.getCertAfterWaiting(ctx, logger, hello)
 	}
 
 	// looks like it's up to us to do all the work and renew the cert
