@@ -749,6 +749,7 @@ func (cfg *Config) obtainCertWithLock(ctx context.Context, log *zap.Logger, name
 		}
 
 		// try to obtain from each issuer until we succeed
+		var useCSR *x509.CertificateRequest
 		var issuedCert *IssuedCertificate
 		var issuerUsed Issuer
 		var issuerKeys []string
@@ -765,16 +766,10 @@ func (cfg *Config) obtainCertWithLock(ctx context.Context, log *zap.Logger, name
 				}
 			}
 
-			// TODO: ZeroSSL's API currently requires CommonName to be set, and requires it be
-			// distinct from SANs. If this was a cert it would violate the BRs, but their certs
-			// are compliant, so their CSR requirements just needlessly add friction, complexity,
-			// and inefficiency for clients. CommonName has been deprecated for 25+ years.
-			useCSR := csr
-			if issuer.IssuerKey() == zerosslIssuerKey {
-				useCSR, err = cfg.generateCSR(privKey, []string{name}, true)
-				if err != nil {
-					return err
-				}
+			useCSR, err = cfg.csrForIssuer(ctx, issuer, name, privKey, csr)
+			if err != nil {
+				log.Error("preparing CSR for issuer", zap.String("issuer", issuer.IssuerKey()), zap.Error(err))
+				continue
 			}
 
 			issuedCert, err = issuer.Issue(ctx, useCSR)
@@ -844,7 +839,7 @@ func (cfg *Config) obtainCertWithLock(ctx context.Context, log *zap.Logger, name
 			"metadata_path":    StorageKeys.SiteMeta(issuerKey, certKey),
 			"csr_pem": pem.EncodeToMemory(&pem.Block{
 				Type:  "CERTIFICATE REQUEST",
-				Bytes: csr.Raw,
+				Bytes: useCSR.Raw,
 			}),
 		})
 
@@ -1074,28 +1069,23 @@ func (cfg *Config) renewStoredCert(ctx context.Context, name string, force, retr
 		}
 
 		// try to obtain from each issuer until we succeed
+		var useCSR *x509.CertificateRequest
 		var issuedCert *IssuedCertificate
 		var issuerUsed Issuer
 		var issuerKeys []string
 		for _, issuer := range cfg.Issuers {
-			// TODO: ZeroSSL's API currently requires CommonName to be set, and requires it be
-			// distinct from SANs. If this was a cert it would violate the BRs, but their certs
-			// are compliant, so their CSR requirements just needlessly add friction, complexity,
-			// and inefficiency for clients. CommonName has been deprecated for 25+ years.
-			useCSR := csr
-			if issuer.IssuerKey() == "zerossl" {
-				useCSR, err = cfg.generateCSR(privateKey, []string{name}, true)
-				if err != nil {
-					return err
-				}
-			}
-
 			issuerKeys = append(issuerKeys, issuer.IssuerKey())
 			if prechecker, ok := issuer.(PreChecker); ok {
 				err = prechecker.PreCheck(ctx, []string{name}, interactive)
 				if err != nil {
 					continue
 				}
+			}
+
+			useCSR, err = cfg.csrForIssuer(ctx, issuer, name, privateKey, csr)
+			if err != nil {
+				log.Error("preparing CSR for issuer", zap.String("issuer", issuer.IssuerKey()), zap.Error(err))
+				continue
 			}
 
 			issuedCert, err = issuer.Issue(ctx, useCSR)
@@ -1184,7 +1174,7 @@ func (cfg *Config) renewStoredCert(ctx context.Context, name string, force, retr
 			"metadata_path":    StorageKeys.SiteMeta(issuerKey, certKey),
 			"csr_pem": pem.EncodeToMemory(&pem.Block{
 				Type:  "CERTIFICATE REQUEST",
-				Bytes: csr.Raw,
+				Bytes: useCSR.Raw,
 			}),
 		})
 
@@ -1298,6 +1288,10 @@ func (cfg *Config) generateCSR(privateKey crypto.PrivateKey, sans []string, useC
 		zap.Int("extra_extensions", len(csrTemplate.ExtraExtensions)),
 	)
 
+	return signCSR(csrTemplate, privateKey)
+}
+
+func signCSR(csrTemplate *x509.CertificateRequest, privateKey crypto.PrivateKey) (*x509.CertificateRequest, error) {
 	csrDER, err := x509.CreateCertificateRequest(rand.Reader, csrTemplate, privateKey)
 	if err != nil {
 		return nil, err
