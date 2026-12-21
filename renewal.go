@@ -81,7 +81,10 @@ func (cfg *Config) RenewManagedCertificate(ctx context.Context, name string, opt
 		cache.mu.Unlock()
 		return Certificate{}, fmt.Errorf("expected one managed certificate cached for %q", name)
 	}
-	r := &managedRenewal{cfg: cfg, opts: opts, old: cache.cache[hashes[0]], done: make(chan struct{})}
+	r := &managedRenewal{
+		cfg: cfg, opts: opts, old: cache.cache[hashes[0]], done: make(chan struct{}),
+		err: errors.New("renewal did not complete"), // for those waiting, in case of a panic
+	}
 	if cache.renewals == nil {
 		cache.renewals = make(map[string]*managedRenewal)
 	}
@@ -112,6 +115,11 @@ type managedRenewal struct {
 	opts RenewOptions
 	old  Certificate
 	done chan struct{}
+
+	// Hash of the certificate that was replaced in storage, which is
+	// different from old if a peer renewed it since we loaded that one.
+	storedHash string
+
 	cert Certificate
 	err  error
 }
@@ -138,15 +146,25 @@ func (r *managedRenewal) checkReplacement(name string) error {
 	return fmt.Errorf("replacement certificate lacks exact name %q", name)
 }
 
-func (r *managedRenewal) install() error {
+// install replaces the old certificate in the cache. If name is set, it
+// replaces the managed certificate currently cached for it instead if
+// the old one is gone, since maintenance may have just swapped it for one
+// that was renewed right before this renewal.
+func (r *managedRenewal) install(name string) error {
 	cache := r.cfg.certCache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
+	current, ok := cache.cache[r.old.hash]
+	if !ok && name != "" {
+		if hashes := cache.cacheIndex[name]; len(hashes) == 1 {
+			current, ok = cache.cache[hashes[0]]
+		}
+	}
 	// A config reload may have removed this certificate during issuance.
-	if current, ok := cache.cache[r.old.hash]; !ok || !current.managed {
+	if !ok || !current.managed {
 		return fmt.Errorf("renewed certificate saved but original certificate left the cache")
 	}
-	cache.removeCertificate(r.old)
+	cache.removeCertificate(current)
 	cache.unsyncedCacheCertificate(r.cert)
 	return nil
 }
@@ -155,7 +173,9 @@ func (cfg *Config) publishRenewal(ctx context.Context, name string, r *managedRe
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	return withStorageFolderLock(ctx, cfg.Storage, cfg.Logger, renewaljournal.Key, func() error {
-		return renewaljournal.Record(ctx, cfg.Storage, r.old.hash, renewaljournal.Notice{
+		// Peers may have either the certificate that we had
+		// in memory or a newer one that was in storage.
+		return renewaljournal.Record(ctx, cfg.Storage, []string{r.old.hash, r.storedHash}, renewaljournal.Notice{
 			Name: name, Issuer: r.cert.issuerKey, Hash: r.cert.hash,
 		})
 	})
@@ -183,14 +203,35 @@ func (c *Cache) RefreshRenewals(ctx context.Context) error {
 		return err
 	}
 	var errs []error
-	// Snapshot just the stores. Never hold the cache lock during storage I/O.
+	// Never hold the cache lock during storage I/O.
 	c.mu.RLock()
-	stores := make([]reflect.Value, 0, len(c.journalStores))
-	for s := range c.journalStores {
-		stores = append(stores, s)
+	managed := make([]Certificate, 0, len(c.cache))
+	for _, cert := range c.cache {
+		if cert.managed {
+			managed = append(managed, cert)
+		}
 	}
 	c.mu.RUnlock()
-	for _, s := range stores {
+	// Get the storage from the current configs, since certificates can outlive
+	// the config they were loaded with, whose storage may have been closed.
+	// Use reflect.Value for identity since Storage values need not be comparable.
+	stores := make(map[reflect.Value]map[string]Certificate)
+	for _, cert := range managed {
+		cfg, err := c.getConfig(cert)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("getting config for %v: %w", cert.Names, err))
+			continue
+		}
+		if cfg == nil || cfg.Storage == nil {
+			continue
+		}
+		s := reflect.ValueOf(cfg.Storage)
+		if stores[s] == nil {
+			stores[s] = make(map[string]Certificate)
+		}
+		stores[s][cert.hash] = cert
+	}
+	for s, certs := range stores {
 		j, err := renewaljournal.Read(ctx, s.Interface().(Storage))
 		if err != nil {
 			errs = append(errs, fmt.Errorf("reading renewal journal: %w", err))
@@ -200,11 +241,15 @@ func (c *Cache) RefreshRenewals(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return errors.Join(append(errs, ctx.Err())...)
 			}
-			c.mu.RLock()
-			old := c.cache[hash]
-			c.mu.RUnlock()
-			if !old.managed || reflect.ValueOf(old.storage) != s || !slices.Contains(old.Names, n.Name) {
+			old, ok := certs[hash]
+			if !ok || !slices.Contains(old.Names, n.Name) {
 				continue
+			}
+			c.mu.RLock()
+			_, ok = c.cache[hash]
+			c.mu.RUnlock()
+			if !ok {
+				continue // replaced or evicted in the meantime
 			}
 			if err := c.applyRenewal(ctx, old, n); err != nil {
 				errs = append(errs, fmt.Errorf("reloading forced renewal for %q: %w", n.Name, err))
@@ -240,7 +285,7 @@ func (c *Cache) applyRenewal(ctx context.Context, old Certificate, n renewaljour
 		if err := r.checkReplacement(n.Name); err != nil {
 			return err
 		}
-		return r.install()
+		return r.install("")
 	}
 	return fmt.Errorf("renewal issuer %q is not configured", n.Issuer)
 }

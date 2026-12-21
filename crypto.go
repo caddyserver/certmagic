@@ -302,6 +302,21 @@ func hashCertificateChain(certChain [][]byte) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
+// hashCertificatePEM is like hashCertificateChain, but for a PEM bundle.
+func hashCertificatePEM(bundle []byte) string {
+	var chain [][]byte
+	for {
+		var block *pem.Block
+		block, bundle = pem.Decode(bundle)
+		if block == nil {
+			return hashCertificateChain(chain)
+		}
+		if block.Type == "CERTIFICATE" {
+			chain = append(chain, block.Bytes)
+		}
+	}
+}
+
 func namesFromCSR(csr *x509.CertificateRequest) []string {
 	var nameSet []string
 	// TODO: CommonName should not be used (it has been deprecated for 25+ years,

@@ -460,3 +460,91 @@ func TestRenewManagedCertificateJournalInterval(t *testing.T) {
 		check(2*time.Minute, 4)
 	})
 }
+
+// newRenewalPeer returns a config with its own cache that shares cfg's storage.
+func newRenewalPeer(t *testing.T, cfg *Config, name string) *Config {
+	t.Helper()
+	peer := *cfg
+	peer.certCache = &Cache{cache: make(map[string]Certificate), cacheIndex: make(map[string][]string), logger: defaultTestLogger}
+	peer.certCache.SetOptions(CacheOptions{GetConfigForCert: func(Certificate) (*Config, error) { return &peer, nil }})
+	if _, err := peer.CacheManagedCertificate(t.Context(), name); err != nil {
+		t.Fatal(err)
+	}
+	return &peer
+}
+
+// Cached certificates outlive the config that loaded them, whose
+// storage may be closed, so notices must be read using the current one.
+func TestRenewManagedCertificateJournalAfterReload(t *testing.T) {
+	const name = "site.example"
+	cfg, issuer := newRenewalTest(t, name)
+	closed := &journalTestStore{Storage: cfg.Storage}
+	peer := newRenewalPeer(t, &Config{
+		Storage: closed, Issuers: cfg.Issuers, Logger: cfg.Logger, OCSP: cfg.OCSP,
+		KeySource: cfg.KeySource, CertSelection: cfg.CertSelection,
+	}, name)
+	reloaded := *peer
+	reloaded.Storage = cfg.Storage
+	peer.certCache.SetOptions(CacheOptions{GetConfigForCert: func(Certificate) (*Config, error) { return &reloaded, nil }})
+
+	fresh, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.certCache.RefreshRenewals(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := closed.polls.Load(); n != 0 {
+		t.Errorf("read journal %d times from storage of the old config", n)
+	}
+	if !servedLeaf(t, &reloaded, issuer.ca, name).Equal(fresh.Leaf) {
+		t.Error("missed forced renewal after config reload")
+	}
+}
+
+// A peer may have renewed the certificate normally, which isn't
+// in the journal, before this instance noticed.
+func TestRenewManagedCertificateJournalNewerPeer(t *testing.T) {
+	const name = "site.example"
+	cfg, issuer := newRenewalTest(t, name)
+	if err := cfg.RenewCertSync(t.Context(), name, true); err != nil {
+		t.Fatal(err)
+	}
+	peer := newRenewalPeer(t, cfg, name)
+	fresh, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.certCache.RefreshRenewals(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !servedLeaf(t, peer, issuer.ca, name).Equal(fresh.Leaf) {
+		t.Error("peer with newer certificate missed forced renewal")
+	}
+}
+
+// Maintenance may replace the cached certificate with one that
+// was just renewed while a forced renewal is already in progress.
+func TestRenewManagedCertificateDuringMaintenance(t *testing.T) {
+	const name = "site.example"
+	cfg, issuer := newRenewalTest(t, name)
+	old := cfg.certCache.AllMatchingCertificates(name)[0]
+	if err := cfg.RenewCertSync(t.Context(), name, true); err != nil {
+		t.Fatal(err)
+	}
+	issuer.beforeIssue = func() {
+		if _, err := cfg.reloadManagedCertificate(t.Context(), old); err != nil {
+			t.Error(err)
+		}
+	}
+	fresh, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(cfg.certCache.AllMatchingCertificates(name)); n != 1 {
+		t.Errorf("expected one cached certificate, got %d", n)
+	}
+	if !servedLeaf(t, cfg, issuer.ca, name).Equal(fresh.Leaf) {
+		t.Error("forced renewal is not served")
+	}
+}

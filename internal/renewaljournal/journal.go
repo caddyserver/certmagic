@@ -63,9 +63,9 @@ func Read(ctx context.Context, store Storage) (Journal, error) {
 	return j, nil
 }
 
-// Record publishes a renewal and drops expired notices on the same write.
-// The caller must hold the storage lock for Key across this operation.
-func Record(ctx context.Context, store Storage, previousHash string, next Notice) error {
+// Record publishes a renewal, which replaces the certificates with any of the
+// previous hashes, and drops expired notices on the same write. The caller must hold the storage lock for Key across this operation.
+func Record(ctx context.Context, store Storage, previousHashes []string, next Notice) error {
 	j, err := Read(ctx, store)
 	if err != nil {
 		return err
@@ -87,7 +87,11 @@ func Record(ctx context.Context, store Storage, previousHash string, next Notice
 	if previous != "" && previous != next.Hash {
 		j[previous] = next
 	}
-	j[previousHash] = next
+	for _, hash := range previousHashes {
+		if hash != "" && hash != next.Hash {
+			j[hash] = next
+		}
+	}
 	data, err := json.Marshal(j)
 	if err != nil {
 		return err

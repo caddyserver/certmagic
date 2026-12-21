@@ -45,7 +45,7 @@ func TestRecord(t *testing.T) {
 		s := new(memoryStore)
 		record := func(name, old, next string) {
 			t.Helper()
-			if err := Record(ctx, s, old, Notice{Name: name, Issuer: "ca-" + next, Hash: next}); err != nil {
+			if err := Record(ctx, s, []string{old}, Notice{Name: name, Issuer: "ca-" + next, Hash: next}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -85,7 +85,7 @@ func TestRecord(t *testing.T) {
 
 func TestMalformedJournal(t *testing.T) {
 	s := &memoryStore{data: []byte("{")}
-	if err := Record(t.Context(), s, "old", Notice{Hash: "new"}); err == nil || string(s.data) != "{" {
+	if err := Record(t.Context(), s, []string{"old"}, Notice{Hash: "new"}); err == nil || string(s.data) != "{" {
 		t.Fatal("overwrote unreadable journal")
 	}
 }
