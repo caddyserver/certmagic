@@ -111,7 +111,7 @@ func (a *atomicFile) Close() (err error) {
 	if err = a.f.Close(); err != nil {
 		return fmt.Errorf("failed to close temp file %q: %w", a.f.Name(), err)
 	}
-	if err = os.Rename(a.f.Name(), a.name); err != nil {
+	if err = rename(a.f.Name(), a.name); err != nil {
 		return fmt.Errorf("failed to rename %q to %q: %w", a.f.Name(), a.name, err)
 	}
 	return nil

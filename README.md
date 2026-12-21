@@ -535,6 +535,16 @@ The notion of a "cluster" or "fleet" of instances that may be serving the same s
 
 The easiest way to change the storage being used is to set `certmagic.Default.Storage` to a value that satisfies the [Storage interface](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#Storage). Keep in mind that a valid `Storage` must be able to implement some operations atomically in order to provide locking and synchronization.
 
+To test a storage backend, import `github.com/caddyserver/certmagic/storagetest` in a `_test.go` file. Supply a fresh, isolated backend for each subtest. The suite writes and deletes keys and acquires locks, so use disposable test storage. For example, CertMagic tests its file backend like this.
+
+```go
+func TestFileStorage(t *testing.T) {
+	storagetest.TestStorage(t, func(t *testing.T) certmagic.Storage {
+		return &certmagic.FileStorage{Path: t.TempDir()}
+	})
+}
+```
+
 If you write a Storage implementation, please add it to the [project wiki](https://github.com/caddyserver/certmagic/wiki/Storage-Implementations) so people can find it!
 
 
