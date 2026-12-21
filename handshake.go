@@ -300,17 +300,10 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 
 	// First check our in-memory cache to see if we've already loaded it
 	cert, matched, defaulted := cfg.getCertificateFromCache(hello)
-	var name string
-	if !matched {
-		var err error
-		name, err = cfg.getNameFromClientHello(hello)
-		if err != nil {
-			return Certificate{}, err
-		}
-		cert, matched, defaulted, err = cfg.waitForManagedLoad(ctx, name, hello)
-		if err != nil {
-			return Certificate{}, err
-		}
+	if !matched && cfg.OnDemand == nil {
+		// It might be loading from storage at this moment, like when the server just started.
+		// (With on-demand TLS we don't have to wait, because we can load it ourselves below.)
+		cert, matched, defaulted = cfg.waitForManagedLoad(ctx, hello)
 	}
 	if matched {
 		logger.Debug("matched certificate in cache",
@@ -325,6 +318,11 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 			return cfg.optionalMaintenance(ctx, cfg.Logger.Named("on_demand"), cert, hello)
 		}
 		return cert, nil
+	}
+
+	name, err := cfg.getNameFromClientHello(hello)
+	if err != nil {
+		return Certificate{}, err
 	}
 
 	// By this point, we need to load or obtain a certificate. If a swarm of requests comes in for the same
@@ -452,39 +450,35 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 	return Certificate{}, fmt.Errorf("%w for '%s'", ErrCertNotAvailable, name)
 }
 
-// Both the exact name and its wildcard share one handshake wait budget.
-const managedLoadWaitTimeout = 30 * time.Second
-
-// waitForManagedLoad retries a cache miss as soon as either candidate
-// finishes. One load may fail or never start while the other succeeds.
-func (cfg *Config) waitForManagedLoad(ctx context.Context, name string, hello *tls.ClientHelloInfo) (Certificate, bool, bool, error) {
-	exact, wildcard := cfg.certCache.managedLoadChans(name)
-	// Recheck after taking the snapshot: a load may have finished and
-	// removed its entry since the handshake's initial cache lookup.
-	cert, matched, defaulted := cfg.getCertificateFromCache(hello)
-	if matched || (exact == nil && wildcard == nil) {
-		return cert, matched, defaulted, nil
+// waitForManagedLoad checks the cache for a certificate for hello, but if there is no
+// match while ManageAsync is still loading a certificate for its name (or the wildcard
+// covering it), it waits for that before giving up. It returns the same values as
+// getCertificateFromCache.
+func (cfg *Config) waitForManagedLoad(ctx context.Context, hello *tls.ClientHelloInfo) (cert Certificate, matched, defaulted bool) {
+	name, err := cfg.getNameFromClientHello(hello)
+	if err != nil {
+		return
 	}
-
-	timeout := time.NewTimer(managedLoadWaitTimeout)
-	defer timeout.Stop()
-	for exact != nil || wildcard != nil {
+	ctx, cancel := context.WithTimeout(ctx, managedLoadWaitTimeout)
+	defer cancel()
+	for {
+		// get the channels before checking the cache, otherwise
+		// we could miss a load that finishes in between
+		exact, wildcard := cfg.certCache.managedLoadChans(name)
+		cert, matched, defaulted = cfg.getCertificateFromCache(hello)
+		if matched || (exact == nil && wildcard == nil) {
+			return
+		}
+		if defaulted && hello.ServerName == "" {
+			return // client didn't ask for a certain name, so there's nothing better to wait for
+		}
 		select {
 		case <-exact:
-			exact = nil
 		case <-wildcard:
-			wildcard = nil
 		case <-ctx.Done():
-			return Certificate{}, false, false, ctx.Err()
-		case <-timeout.C:
-			exact, wildcard = nil, nil
-		}
-		cert, matched, defaulted = cfg.getCertificateFromCache(hello)
-		if matched {
-			break
+			return
 		}
 	}
-	return cert, matched, defaulted, nil
 }
 
 // loadCertFromStorage loads the certificate for name from storage and maintains it
@@ -1054,95 +1048,57 @@ var (
 	certLoadWaitChansMu sync.Mutex
 )
 
-// managedLoad tracks one name whose certificate a Manage call is
-// loading, or is expected to load soon (see Config.ExpectNames). The
-// registry itself lives on the Cache (see Cache.managedLoads), so all
-// Configs sharing a cache register and wait on the same entries. A
-// handshake for a name with an entry waits for the entry's channel to
-// close and then checks the cache again, instead of failing with "no
-// certificate available" while the certificate is still being loaded
-// (see https://github.com/caddyserver/caddy/issues/8431).
-type managedLoad struct {
-	// done is closed when the last load for the name finishes,
-	// whether or not it cached a certificate
-	done chan struct{}
+// managedLoadWaitTimeout is how long a handshake waits
+// for ManageAsync to finish loading its certificate.
+const managedLoadWaitTimeout = 30 * time.Second
 
-	// loads counts the loads for the name that are currently in
-	// flight; 0 means the name has only been announced with
-	// ExpectNames and no load has started yet
-	loads int
+// managedLoad is the state of a name's certificate being loaded by
+// ManageAsync, possibly by more than one call at the same time.
+type managedLoad struct {
+	count int           // how many loads are ongoing
+	done  chan struct{} // closed when any one of them finishes, successful or not
 }
 
-// beginManagedLoad registers an in-flight managed load for name and
-// returns a function that marks this load as finished. If the name
-// was announced with ExpectNames, the load adopts that entry:
-// the same channel is kept, so handshakes that are already waiting
-// keep waiting on the channel this load will close. Overlapping
-// loads for the same name are reference-counted: the channel closes
-// only when the last of them finishes, so a waiter cannot wake early
-// on another Manage call's load, check a still-empty cache, and
-// fail. The returned function is idempotent; calling it more than
-// once has no further effect.
+// beginManagedLoad registers that a certificate for name is being loaded.
+// The returned function must be called once when loading has finished.
 func (certCache *Cache) beginManagedLoad(name string) (end func()) {
 	certCache.managedLoadsMu.Lock()
-	if certCache.managedLoads == nil {
-		certCache.managedLoads = make(map[string]*managedLoad)
-	}
-	entry, ok := certCache.managedLoads[name]
-	if !ok {
-		entry = &managedLoad{done: make(chan struct{})}
-		certCache.managedLoads[name] = entry
-	}
-	entry.loads++
-	certCache.managedLoadsMu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() { certCache.finishManagedLoad(name) })
-	}
-}
-
-// finishManagedLoad marks one in-flight load for name as finished.
-// When the last load finishes, it closes the entry's channel, waking
-// any handshakes waiting for it, and removes the entry.
-func (certCache *Cache) finishManagedLoad(name string) {
-	certCache.managedLoadsMu.Lock()
 	defer certCache.managedLoadsMu.Unlock()
-	entry, ok := certCache.managedLoads[name]
-	if !ok || entry.loads == 0 {
-		return
+	load := certCache.managedLoads[name]
+	if load == nil {
+		load = &managedLoad{done: make(chan struct{})}
+		if certCache.managedLoads == nil {
+			certCache.managedLoads = make(map[string]*managedLoad)
+		}
+		certCache.managedLoads[name] = load
 	}
-	entry.loads--
-	if entry.loads > 0 {
-		return
+	load.count++
+	return func() {
+		certCache.managedLoadsMu.Lock()
+		defer certCache.managedLoadsMu.Unlock()
+		close(load.done)
+		load.done = make(chan struct{})
+		load.count--
+		if load.count == 0 {
+			delete(certCache.managedLoads, name)
+		}
 	}
-	close(entry.done)
-	delete(certCache.managedLoads, name)
 }
 
-// managedLoadChans snapshots both candidates under one lock. Missing
-// entries leave nil channels, disabling those cases in the caller's select.
+// managedLoadChans returns channels that are closed when a load finishes for
+// name and for the wildcard covering it. A channel is nil if there is no load.
 func (certCache *Cache) managedLoadChans(name string) (exact, wildcard <-chan struct{}) {
 	certCache.managedLoadsMu.Lock()
 	defer certCache.managedLoadsMu.Unlock()
-	if entry := certCache.managedLoads[name]; entry != nil {
-		exact = entry.done
+	if load := certCache.managedLoads[name]; load != nil {
+		exact = load.done
 	}
-	if idx := strings.IndexByte(name, '.'); idx > 0 {
-		if entry := certCache.managedLoads["*"+name[idx:]]; entry != nil && entry.done != exact {
-			wildcard = entry.done
+	if _, parent, ok := strings.Cut(name, "."); ok {
+		if load := certCache.managedLoads["*."+parent]; load != nil {
+			wildcard = load.done
 		}
 	}
 	return
-}
-
-// beginManagedLoad registers an in-flight managed load for name on
-// cfg's certificate cache; see Cache.beginManagedLoad.
-func (cfg *Config) beginManagedLoad(name string) (end func()) {
-	if cfg.certCache == nil {
-		return func() {}
-	}
-	return cfg.certCache.beginManagedLoad(name)
 }
 
 type serializableClientHello struct {
