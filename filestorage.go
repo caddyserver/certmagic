@@ -33,7 +33,7 @@ import (
 // FileStorage facilitates forming file paths derived from a root
 // directory. It is used to get file paths in a consistent,
 // cross-platform way or persisting ACME assets on the file system.
-// The presence of a lock file for a given key indicates a lock
+// By default, the presence of a lock file for a given key indicates a lock
 // is held and is thus unavailable.
 //
 // Locks are created atomically by relying on the file system to
@@ -68,6 +68,14 @@ import (
 // switched away from using .unlock files.
 type FileStorage struct {
 	Path string
+
+	// UseNativeLocks uses flock instead of renewable lock files on Linux,
+	// macOS and the BSDs. Unsupported platforms return an error on lock
+	// acquisition. Every process sharing Path must use the same protocol.
+	// Enable only if the filesystem coordinates flock across all clients.
+	// Stop all users before switching modes. Never remove native lock files
+	// while the storage is in use.
+	UseNativeLocks bool
 }
 
 // Exists returns true if key exists in s.
@@ -172,6 +180,9 @@ func (s *FileStorage) Filename(key string) string {
 // number of attempts given.
 // if attempts is negative then it will try forever.
 func (s *FileStorage) obtainLock(ctx context.Context, name string, attempts int) (bool, error) {
+	if s.UseNativeLocks {
+		return s.nativeLock(ctx, name, attempts < 0)
+	}
 	filename := s.lockFilename(name)
 
 	for {
@@ -254,6 +265,9 @@ func (s *FileStorage) TryLock(ctx context.Context, name string) (bool, error) {
 
 // Unlock releases the lock for name.
 func (s *FileStorage) Unlock(_ context.Context, name string) error {
+	if s.UseNativeLocks {
+		return s.nativeUnlock(name)
+	}
 	return os.Remove(s.lockFilename(name))
 }
 
