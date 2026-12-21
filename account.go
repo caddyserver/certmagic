@@ -425,7 +425,9 @@ func (am *ACMEIssuer) mostRecentAccountEmail(ctx context.Context, caURL string) 
 		return "", false
 	}
 
-	account, err := am.loadOrCreateAccount(ctx, caURL, path.Base(accountList[0]))
+	// A concurrent save may have written only the registration. Creating an
+	// account here would mistake the folder name (e.g. "default") for a contact.
+	account, err := am.loadAccount(ctx, caURL, path.Base(accountList[0]))
 	if err != nil {
 		return "", false
 	}
