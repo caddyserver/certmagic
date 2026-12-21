@@ -124,24 +124,25 @@ func TestStorage(t *testing.T, newStorage func(t *testing.T) certmagic.Storage) 
 			for _, value := range [][]byte{a, b} {
 				go func() { done <- s.Store(ctx, "key", value) }()
 			}
-			for pending := 2; pending >= 0; {
-				select {
-				case err := <-done:
-					if err != nil {
-						t.Fatalf("Store: %v", err)
-					}
-					pending--
-				default:
-					if pending == 0 {
-						pending-- // one last read after both writes
-					}
-				}
+			for pending := 2; ; {
 				got, err := s.Load(ctx, "key")
 				if err != nil {
 					t.Fatalf("Load during concurrent writes: %v", err)
 				}
 				if !bytes.Equal(got, a) && !bytes.Equal(got, b) {
 					t.Fatalf("concurrent writes exposed a value of %d bytes matching neither input", len(got))
+				}
+				if pending == 0 {
+					break // that was the last read after both writes
+				}
+				// Don't read all the time, since that can block writes.
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatalf("Store: %v", err)
+					}
+					pending--
+				case <-time.After(time.Millisecond):
 				}
 			}
 		}

@@ -22,7 +22,7 @@ func TestRetryRename(t *testing.T) {
 		} {
 			failure := &os.LinkError{Op: "rename", Old: "temp", New: "key", Err: tc.err}
 			calls := 0
-			err := retryRename(func() error {
+			err := retry(func() error {
 				calls++
 				if calls == 1 || tc.persistent {
 					return failure
