@@ -95,10 +95,52 @@ func TestCertificateStorage(t *testing.T, s certmagic.CertificateStorage, first,
 			}
 		}
 	}
+
+	// Loads must never observe a mix of two versions.
+	done := make(chan error, 1)
+	go func() {
+		for i := range 50 {
+			res := first
+			if i%2 == 1 {
+				res = replacement
+			}
+			if err := s.StoreCertificateResource(ctx, key, res); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for storing := true; storing; {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			storing = false
+		default:
+		}
+		got, err := s.LoadCertificateResource(ctx, key)
+		if err != nil {
+			t.Fatalf("load during replacement: %v", err)
+		}
+		if _, err := tls.X509KeyPair(got.CertificatePEM, got.PrivateKeyPEM); err != nil {
+			t.Fatalf("load during replacement returned mixed versions: %v", err)
+		}
+	}
+
+	// Deleting must preserve other assets, such as archived keys.
+	archive := priv + ".compromised"
+	if err := s.Store(ctx, archive, first.PrivateKeyPEM); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if err := s.DeleteCertificateResource(ctx, key); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if value, err := s.Load(ctx, archive); err != nil || !bytes.Equal(value, first.PrivateKeyPEM) {
+		t.Fatalf("archived private key was not preserved by deletion: %v", err)
 	}
 	if _, err := s.LoadCertificateResource(ctx, key); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("load after delete: %v", err)
@@ -107,5 +149,23 @@ func TestCertificateStorage(t *testing.T, s certmagic.CertificateStorage, first,
 		if s.Exists(ctx, k) {
 			t.Errorf("logical asset %s survived deletion", k)
 		}
+	}
+
+	// Assets can also be stored separately, such as by a storage import.
+	metadata, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, value := range map[string][]byte{crt: first.CertificatePEM, priv: first.PrivateKeyPEM, meta: metadata} {
+		if err := s.Store(ctx, k, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.LoadCertificateResource(ctx, key)
+	if err != nil {
+		t.Fatalf("loading separately stored assets: %v", err)
+	}
+	if !bytes.Equal(got.CertificatePEM, first.CertificatePEM) || !bytes.Equal(got.PrivateKeyPEM, first.PrivateKeyPEM) || !slices.Equal(got.SANs, first.SANs) {
+		t.Error("separately stored assets differ from loaded resource")
 	}
 }

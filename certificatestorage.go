@@ -38,7 +38,11 @@ import (
 //
 // The ordinary Storage interface must expose the same data under the
 // logical SiteCert, SitePrivateKey and SiteMeta keys for listing, cleanup,
-// key reuse and storage transfers. These can be virtual views. JSON
+// key reuse and storage transfers. These can be virtual views, but they
+// must be writable: a resource stored as three separate assets, such as
+// by a storage import or before the backend implemented this interface,
+// must be returned by LoadCertificateResource. If it is reported missing
+// instead, CertMagic obtains a new certificate. JSON
 // encoding CertificateResource produces only the metadata. Store both
 // PEM fields separately alongside it, including the complete chain.
 type CertificateStorage interface {

@@ -391,3 +391,106 @@ func TestCertificateStorageCleanupRechecks(t *testing.T) {
 		t.Fatal("cleanup failed to preserve a concurrent renewal")
 	}
 }
+
+// A certificate that can't be deleted must not keep others from being cleaned up.
+func TestCertificateStorageCleanupContinues(t *testing.T) {
+	ctx := t.Context()
+	cfg, iss, _, _ := testLocalCacheConfig(t)
+	s := newResourceBackend(t)
+	cfg.Storage = s
+	for _, name := range []string{"a.example", "b.example"} {
+		if err := cfg.saveCertResource(ctx, iss, testIssuedCertResource(t, iss, name, time.Now().Add(-100*24*time.Hour))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.deleteErr = errors.New("backend unavailable")
+	if err := deleteExpiredCerts(ctx, s, cfg.Logger, 0); err != nil {
+		t.Fatal(err)
+	}
+	if s.deletes != 2 {
+		t.Fatalf("cleanup tried to delete %d certificates, expected 2", s.deletes)
+	}
+}
+
+// Storage that doesn't implement CertificateStorage keeps using single assets.
+func TestOrdinaryStorageMaintenance(t *testing.T) {
+	ctx := t.Context()
+	cfg, iss, _, _ := testLocalCacheConfig(t)
+	cfg.OCSP.DisableStapling = true
+	const name = "example.com"
+	folder := StorageKeys.CertsSitePrefix(iss.IssuerKey(), name)
+	save := func() CertificateResource {
+		t.Helper()
+		res := testIssuedCertResource(t, iss, name, time.Now())
+		if err := cfg.saveCertResource(ctx, iss, res); err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	load := func() Certificate {
+		t.Helper()
+		cert, err := cfg.loadManagedCertificate(ctx, name, cfg.groundTruthStorage())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert
+	}
+
+	save()
+	stale := load()
+	res := save()
+	current := load()
+	ari := acme.RenewalInfo{ExplanationURL: "https://example.com/renew"}
+	if stored, err := cfg.storeARI(ctx, stale, ari); err != nil || stored {
+		t.Fatalf("ARI of replaced certificate: stored=%v, %v", stored, err)
+	}
+	if stored, err := cfg.storeARI(ctx, current, ari); err != nil || !stored {
+		t.Fatalf("ARI: stored=%v, %v", stored, err)
+	}
+	updated, err := cfg.loadCertResource(ctx, iss, name, cfg.groundTruthStorage())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := updated.getARI(); err != nil || info == nil || info.ExplanationURL != ari.ExplanationURL {
+		t.Fatalf("ARI was not stored: %v", err)
+	}
+	if !bytes.Equal(updated.CertificatePEM, res.CertificatePEM) || !bytes.Equal(updated.PrivateKeyPEM, res.PrivateKeyPEM) {
+		t.Fatal("storing ARI changed the certificate or key")
+	}
+
+	priv := StorageKeys.SitePrivateKey(iss.IssuerKey(), name)
+	if err := cfg.moveCompromisedPrivateKey(ctx, stale, cfg.Logger); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Storage.Exists(ctx, priv) {
+		t.Fatal("moved a key that was already replaced")
+	}
+	if err := cfg.moveCompromisedPrivateKey(ctx, current, cfg.Logger); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Storage.Exists(ctx, priv) {
+		t.Fatal("compromised key is still in use")
+	}
+	if archived, err := cfg.Storage.Load(ctx, priv+".compromised"); err != nil || !bytes.Equal(archived, res.PrivateKeyPEM) {
+		t.Fatalf("archived key: %v", err)
+	}
+
+	// revocation removes the folder, unless it has other assets like that key
+	res = save()
+	if err := cfg.deleteSiteAssets(ctx, iss.IssuerKey(), name, res.CertificatePEM); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Storage.Exists(ctx, priv+".compromised") {
+		t.Fatal("archived key was deleted")
+	}
+	if err := cfg.Storage.Delete(ctx, priv+".compromised"); err != nil {
+		t.Fatal(err)
+	}
+	res = save()
+	if err := cfg.deleteSiteAssets(ctx, iss.IssuerKey(), name, res.CertificatePEM); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Storage.Exists(ctx, folder) {
+		t.Fatal("empty site folder was left behind")
+	}
+}

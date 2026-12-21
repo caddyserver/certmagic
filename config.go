@@ -1490,7 +1490,7 @@ func (cfg *Config) storageHasCertResources(ctx context.Context, issuer Issuer, d
 // Another instance may have replaced it while the revocation was in flight.
 func (cfg *Config) deleteSiteAssets(ctx context.Context, issuerKey, domain string, observed []byte) error {
 	folder := StorageKeys.CertsSitePrefix(issuerKey, domain)
-	return withStorageFolderLock(ctx, cfg.Storage, cfg.Logger, folder, func() error {
+	err := withStorageFolderLock(ctx, cfg.Storage, cfg.Logger, folder, func() error {
 		// The copy cached before revocation is obsolete even if a peer
 		// has already removed or replaced the authoritative certificate.
 		if cfg.LocalCache != nil {
@@ -1508,6 +1508,11 @@ func (cfg *Config) deleteSiteAssets(ctx context.Context, issuerKey, domain strin
 		}
 		return deleteResource(ctx, cfg.Storage, folder)
 	})
+	if err != nil {
+		return err
+	}
+	// the folder may still have other assets, like archived keys
+	return deleteEmptySiteFolder(ctx, cfg.Storage, cfg.Logger, folder)
 }
 
 // lockKey returns a key for a lock that is specific to the operation
