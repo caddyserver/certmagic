@@ -17,7 +17,9 @@ package certmagic
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io/fs"
 	"path"
 	"regexp"
 	"strings"
@@ -194,16 +196,49 @@ type KeyInfo struct {
 	IsTerminal bool // false for directories (keys that act as prefix for other keys)
 }
 
-// storeTx stores all the values or none at all.
+// storeTx saves a set of related values and attempts to restore the
+// previous set on a write error. Callers must coordinate concurrent writers.
+// A crash or storage failure during rollback can still leave a partial set.
 func storeTx(ctx context.Context, s Storage, all []keyValue) error {
+	// Snapshot every key before writing. Only a missing key is safe
+	// to delete on rollback. An unreadable key may still hold valid data.
+	previous := make(map[string][]byte, len(all))
+	for _, kv := range all {
+		value, err := s.Load(ctx, kv.key)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("loading previous value of %s: %w", kv.key, err)
+		}
+		previous[kv.key] = value
+	}
+
 	for i, kv := range all {
 		err := s.Store(ctx, kv.key, kv.value)
-		if err != nil {
-			for j := i - 1; j >= 0; j-- {
-				s.Delete(ctx, all[j].key)
-			}
-			return err
+		if err == nil {
+			continue
 		}
+
+		// Cancellation may have caused the failure. Give the entire rollback
+		// its own time budget so a stalled backend cannot hold locks forever.
+		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		errs := []error{err}
+		// A backend can return an error after committing the failed write.
+		for j := i; j >= 0; j-- {
+			key := all[j].key
+			var restoreErr error
+			if value, existed := previous[key]; existed {
+				restoreErr = s.Store(restoreCtx, key, value)
+			} else {
+				restoreErr = s.Delete(restoreCtx, key)
+			}
+			if restoreErr != nil {
+				errs = append(errs, fmt.Errorf("restoring %s: %w", key, restoreErr))
+			}
+		}
+		return errors.Join(errs...)
 	}
 	return nil
 }
