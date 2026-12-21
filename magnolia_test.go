@@ -12,10 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build go1.27
+
 package certmagic
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"net"
 	"net/http"
 	"os"
 	"testing"
@@ -30,13 +37,23 @@ import (
 //
 // CERTMAGIC_TEST_MAGNOLIA=directory go test -count=1 -run '^TestMagnoliaACME$'
 // CERTMAGIC_TEST_MAGNOLIA=issue go test -count=1 -run '^TestMagnoliaACME$'
+// CERTMAGIC_TEST_MAGNOLIA=issue-mldsa44 go test -count=1 -run '^TestMagnoliaACME$'
 //
-// The second mode registers a disposable account and requests a certificate.
-// Neither mode installs a trust root or modifies the default issuers.
+// Issuance requires Go 1.27+ to parse the RELATIVE-OID in the issuer
+// name (golang/go#75260). It registers a disposable account.
+// No mode modifies the system trust store or default issuers.
 func TestMagnoliaACME(t *testing.T) {
 	mode := os.Getenv("CERTMAGIC_TEST_MAGNOLIA")
-	if testing.Short() || (mode != "directory" && mode != "issue") {
-		t.Skip("set CERTMAGIC_TEST_MAGNOLIA to directory or issue for the live Magnolia test")
+	if testing.Short() {
+		t.Skip("skipping live Magnolia test in short mode")
+	}
+	kg := DefaultKeyGenerator
+	switch mode {
+	case "directory", "issue":
+	case "issue-mldsa44":
+		kg = StandardKeyGenerator{KeyType: MLDSA44}
+	default:
+		t.Skip("set CERTMAGIC_TEST_MAGNOLIA to directory, issue or issue-mldsa44 for the live Magnolia test")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
@@ -73,8 +90,8 @@ func TestMagnoliaACME(t *testing.T) {
 		return
 	}
 
-	const name = "certmagic.example"
-	key, err := DefaultKeyGenerator.GenerateKey()
+	const name = "certmagic.example.com"
+	key, err := kg.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +111,34 @@ func TestMagnoliaACME(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := loaded.Leaf.VerifyHostname(name); err != nil {
+	// draft-ietf-plants-merkle-tree-certs-09, id-alg-mtcProof.
+	var alg pkix.AlgorithmIdentifier
+	mtcProof := asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 6, 67}
+	rest, err := asn1.Unmarshal(loaded.Leaf.RawSignatureAlgorithm, &alg)
+	if err != nil || len(rest) != 0 || !alg.Algorithm.Equal(mtcProof) {
+		t.Fatalf("expected an MTC proof, got signature algorithm %x", loaded.Leaf.RawSignatureAlgorithm)
+	}
+	t.Logf("issued %s certificate from %s", loaded.Leaf.PublicKeyAlgorithm, loaded.Leaf.Issuer)
+	testMagnoliaHandshake(t, ctx, loaded, name)
+}
+
+// Pin just the issued leaf in a private pool. This checks TLS 1.3
+// presentation and proof of key possession, not MTC trust or negotiation.
+func testMagnoliaHandshake(t *testing.T, ctx context.Context, loaded Certificate, name string) {
+	t.Helper()
+	roots := x509.NewCertPool()
+	roots.AddCert(loaded.Leaf)
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	server := tls.Server(a, &tls.Config{Certificates: []tls.Certificate{loaded.Certificate}})
+	client := tls.Client(b, &tls.Config{ServerName: name, RootCAs: roots, MinVersion: tls.VersionTLS13})
+	done := make(chan error, 1)
+	go func() { done <- server.HandshakeContext(ctx) }()
+	if err := client.HandshakeContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 }
