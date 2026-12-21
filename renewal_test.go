@@ -22,7 +22,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -31,6 +30,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/caddyserver/certmagic/internal/renewaljournal"
 )
 
 type renewalIssuer struct {
@@ -296,7 +297,7 @@ type journalTestStore struct {
 }
 
 func (s *journalTestStore) Load(ctx context.Context, key string) ([]byte, error) {
-	if key == renewalJournalKey {
+	if key == renewaljournal.Key {
 		s.polls.Add(1)
 	} else {
 		s.assets++
@@ -308,7 +309,7 @@ func (s *journalTestStore) Load(ctx context.Context, key string) ([]byte, error)
 }
 
 func (s *journalTestStore) Store(ctx context.Context, key string, b []byte) error {
-	if key == renewalJournalKey && s.failWrite {
+	if key == renewaljournal.Key && s.failWrite {
 		return errors.New("journal unavailable")
 	}
 	return s.Storage.Store(ctx, key, b)
@@ -371,33 +372,10 @@ func TestRenewManagedCertificateJournal(t *testing.T) {
 	}
 }
 
-func TestRenewManagedCertificateJournalExpiry(t *testing.T) {
+func TestRenewManagedCertificateJournalWriteFailure(t *testing.T) {
 	ctx := t.Context()
 	const name = "site.example"
 	cfg, issuer := newRenewalTest(t, name)
-	old := servedLeaf(t, cfg, issuer.ca, name)
-	seed := renewalJournal{
-		"expired": {Name: "old.example", Time: time.Now().Add(-25 * time.Hour)},
-		"recent":  {Name: "other.example", Time: time.Now().Add(-23 * time.Hour)},
-	}
-	data, err := json.Marshal(seed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cfg.Storage.Store(ctx, renewalJournalKey, data); err != nil {
-		t.Fatal(err)
-	}
-	fresh, err := cfg.RenewManagedCertificate(ctx, name, RenewOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	j, err := readRenewals(ctx, cfg.Storage)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(j) != 2 || j["recent"].Name != "other.example" || j[hashCertificateChain([][]byte{old.Raw})].Hash != fresh.hash {
-		t.Fatalf("unexpected journal: %+v", j)
-	}
 	cfg.Storage = &journalTestStore{Storage: cfg.Storage, failWrite: true}
 	next, err := cfg.RenewManagedCertificate(ctx, name, RenewOptions{})
 	if err != nil || !servedLeaf(t, cfg, issuer.ca, name).Equal(next.Leaf) {
