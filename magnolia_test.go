@@ -57,11 +57,7 @@ func TestMagnoliaACME(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	cfg := &Config{Storage: &FileStorage{Path: t.TempDir()}, Logger: defaultTestLogger}
-	issuer := NewACMEIssuer(cfg, ACMEIssuer{
-		CA:          "https://acme.insecure.exp.magnolia-ca.dev/directory",
-		DNS01Solver: magnoliaSolver{},
-	})
+	issuer := magnoliaIssuer(t)
 	client, err := issuer.newBasicACMEClient()
 	if err != nil {
 		t.Fatal(err)
@@ -90,12 +86,27 @@ func TestMagnoliaACME(t *testing.T) {
 		return
 	}
 
-	const name = "certmagic.example.com"
+	issueMagnolia(t, ctx, issuer, kg)
+}
+
+func magnoliaIssuer(t *testing.T) *ACMEIssuer {
+	t.Helper()
+	cfg := &Config{Storage: &FileStorage{Path: t.TempDir()}, Logger: defaultTestLogger}
+	return NewACMEIssuer(cfg, ACMEIssuer{
+		CA:          "https://acme.insecure.exp.magnolia-ca.dev/directory",
+		DNS01Solver: magnoliaSolver{},
+	})
+}
+
+const magnoliaName = "certmagic.example.com"
+
+func issueMagnolia(t *testing.T, ctx context.Context, issuer *ACMEIssuer, kg KeyGenerator) (acme.Certificate, []byte) {
+	t.Helper()
 	key, err := kg.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	csr, err := cfg.generateCSR(key, []string{name}, false)
+	csr, err := issuer.config.generateCSR(key, []string{magnoliaName}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +118,13 @@ func TestMagnoliaACME(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := makeCertificate(issued.Certificate, keyPEM)
+	checkMagnoliaCertificate(t, ctx, issued.Certificate, keyPEM)
+	return issued.Metadata.(acme.Certificate), keyPEM
+}
+
+func checkMagnoliaCertificate(t *testing.T, ctx context.Context, chain, keyPEM []byte) {
+	t.Helper()
+	loaded, err := makeCertificate(chain, keyPEM)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +136,7 @@ func TestMagnoliaACME(t *testing.T) {
 		t.Fatalf("expected an MTC proof, got signature algorithm %x", loaded.Leaf.RawSignatureAlgorithm)
 	}
 	t.Logf("issued %s certificate from %s", loaded.Leaf.PublicKeyAlgorithm, loaded.Leaf.Issuer)
-	testMagnoliaHandshake(t, ctx, loaded, name)
+	testMagnoliaHandshake(t, ctx, loaded, magnoliaName)
 }
 
 // Pin just the issued leaf in a private pool. This checks TLS 1.3
