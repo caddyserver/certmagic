@@ -1169,21 +1169,23 @@ func validateIssuedCertificate(issued *IssuedCertificate, keyPEM []byte, csr *x5
 	if err != nil {
 		return fmt.Errorf("invalid issued certificate or key pair: %v", err)
 	}
-	// X509KeyPair checks the leaf against the private key, but does not
-	// parse the rest of the chain. Leaf may be nil with x509keypairleaf=0.
-	for i, der := range pair.Certificate {
-		if i == 0 && pair.Leaf != nil {
-			continue
-		}
-		cert, err := x509.ParseCertificate(der)
+	leaf := pair.Leaf
+	if leaf == nil { // when using GODEBUG=x509keypairleaf=0
+		leaf, err = x509.ParseCertificate(pair.Certificate[0])
 		if err != nil {
-			return fmt.Errorf("parsing issued certificate at chain index %d: %v", i, err)
-		}
-		if i == 0 {
-			pair.Leaf = cert
+			return fmt.Errorf("parsing issued certificate: %v", err)
 		}
 	}
-	leaf := pair.Leaf
+	// X509KeyPair only checks the leaf. Make sure the rest of the chain isn't
+	// garbage, but don't be strict about it: we only pass it on to clients,
+	// and Go refuses to parse some certificates that they do accept, such as
+	// private CAs with negative serial numbers.
+	for i, der := range pair.Certificate[1:] {
+		var cert struct{ TBS, SignatureAlgorithm, Signature asn1.RawValue }
+		if rest, err := asn1.Unmarshal(der, &cert); err != nil || len(rest) > 0 {
+			return fmt.Errorf("malformed issued certificate at chain index %d: %v", i+1, err)
+		}
+	}
 	for _, name := range csr.DNSNames {
 		if err := leaf.VerifyHostname(name); err != nil {
 			return fmt.Errorf("issued certificate does not cover requested DNS name: %v", err)
@@ -1195,7 +1197,7 @@ func validateIssuedCertificate(issued *IssuedCertificate, keyPEM []byte, csr *x5
 		}
 	}
 	for _, email := range csr.EmailAddresses {
-		if !slices.Contains(leaf.EmailAddresses, email) {
+		if !slices.ContainsFunc(leaf.EmailAddresses, func(e string) bool { return strings.EqualFold(e, email) }) {
 			return fmt.Errorf("issued certificate does not cover email %q", email)
 		}
 	}

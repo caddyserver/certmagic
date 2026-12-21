@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"math/big"
 	"testing"
 	"time"
 )
@@ -163,4 +164,53 @@ func TestIssuedCertificateSubjects(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Clients accept some things that Go doesn't, or that differ from
+// the request in ways that don't matter; don't reject those.
+func TestIssuedCertificateLeniency(t *testing.T) {
+	cfg := &Config{Logger: defaultTestLogger}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM, err := PEMEncodePrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := func(t *testing.T, name string) (*IssuedCertificate, *x509.CertificateRequest) {
+		t.Helper()
+		csr, err := cfg.generateCSR(key, []string{name}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued, err := new(fakeIssuer).Issue(t.Context(), csr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return issued, csr
+	}
+
+	t.Run("intermediate with negative serial number", func(t *testing.T) {
+		issued, csr := issue(t, "example.com")
+		intermediate, _, _ := mustIssueTestCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(0x55667788)}, nil, nil)
+		// Go doesn't create these either, so flip the sign bit in the encoded one
+		serial := []byte{0x02, 0x04, 0x55, 0x66, 0x77, 0x88}
+		negative := []byte{0x02, 0x04, 0xd5, 0x66, 0x77, 0x88}
+		der := bytes.Replace(intermediate.Raw, serial, negative, 1)
+		if _, err := x509.ParseCertificate(der); err == nil {
+			t.Fatal("expected Go to refuse the intermediate")
+		}
+		issued.Certificate = append(issued.Certificate, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+		if err := validateIssuedCertificate(issued, keyPEM, csr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("email address case", func(t *testing.T) {
+		issued, _ := issue(t, "User@Example.com")
+		_, csr := issue(t, "user@example.com")
+		if err := validateIssuedCertificate(issued, keyPEM, csr); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
