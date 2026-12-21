@@ -529,3 +529,29 @@ func TestRenewAtPeerAlreadyRenewed(t *testing.T) {
 		t.Fatal("expected to reload the peer's replacement without issuing")
 	}
 }
+
+// A replacement that still matches the application's criteria
+// must not be renewed on every check.
+func TestRenewAtReplacementStillMatches(t *testing.T) {
+	now := time.Now()
+	at := now.Add(-time.Hour)
+	cfg := &Config{
+		certCache: &Cache{},
+		Logger:    defaultTestLogger,
+		RenewAt:   func(*x509.Certificate) time.Time { return at },
+	}
+	for _, tc := range []struct {
+		notBefore time.Time
+		want      bool
+	}{
+		{notBefore: at.Add(-time.Minute), want: true},
+		{notBefore: at, want: false},
+		{notBefore: now, want: false},
+	} {
+		leaf := &x509.Certificate{NotBefore: tc.notBefore, NotAfter: now.Add(60 * 24 * time.Hour)}
+		cert := Certificate{Certificate: tls.Certificate{Leaf: leaf}}
+		if got := cert.NeedsRenewal(cfg); got != tc.want {
+			t.Errorf("NotBefore %v after scheduled time: NeedsRenewal = %v, want %v", tc.notBefore.Sub(at), got, tc.want)
+		}
+	}
+}

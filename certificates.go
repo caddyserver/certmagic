@@ -186,8 +186,10 @@ func (cfg *Config) certNeedsRenewal(leaf *x509.Certificate, ari acme.RenewalInfo
 	}
 
 	// An application can advance renewal without delaying the usual checks.
+	// Skip certificates issued since then, otherwise a replacement that still
+	// matches the application's criteria would be renewed over and over.
 	if cfg.RenewAt != nil {
-		if at := cfg.RenewAt(leaf); !at.IsZero() && !time.Now().Before(at) {
+		if at := cfg.RenewAt(leaf); !at.IsZero() && !time.Now().Before(at) && leaf.NotBefore.Before(at) {
 			logger.Info("certificate due for early renewal", zap.Time("renew_at", at))
 			return true
 		}

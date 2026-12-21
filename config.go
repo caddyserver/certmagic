@@ -57,13 +57,17 @@ type Config struct {
 
 	// RenewAt optionally schedules early renewal for a leaf certificate.
 	// Return a stable absolute time, or the zero time for normal renewal.
+	// It only applies to certificates that became valid before that time,
+	// so a replacement doesn't have to be renewed again right away.
 	// Renewal is due on the first check at or after that time, or sooner
 	// if ARI or expiration requires it. On-demand checks run on handshakes.
 	//
 	// The callback must be fast, safe for concurrent use, and must not
-	// modify the certificate or call back into the cache. It may run under
+	// panic, modify the certificate or call back into the cache. It may run under
 	// a cache lock and again on the certificate read from storage. Ensure
-	// replacements no longer qualify to avoid repeated renewals.
+	// replacements no longer qualify, since CAs may backdate certificates.
+	// If nil, Default.RenewAt is used, so make sure that one also suits
+	// configs that have their own KeySource or ReusePrivateKeys.
 	RenewAt func(leaf *x509.Certificate) time.Time
 
 	// An optional event callback clients can set
