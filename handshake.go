@@ -168,6 +168,11 @@ func (cfg *Config) getCertificateFromCache(hello *tls.ClientHelloInfo) (cert Cer
 			candidate := strings.Join(labels, ".")
 			cert, matched = cfg.selectCert(hello, candidate)
 			if matched {
+				// An expired wildcard cannot be renewed using the exact SNI.
+				// Let on-demand TLS load or obtain a certificate for that name.
+				if cfg.OnDemand != nil && cert.managed && cert.Expired() {
+					return Certificate{}, false, false
+				}
 				return
 			}
 		}
@@ -453,6 +458,11 @@ func (cfg *Config) loadCertFromStorage(ctx context.Context, logger *zap.Logger, 
 		labels := strings.Split(name, ".")
 		labels[0] = "*"
 		loadedCert, err = cfg.CacheManagedCertificate(ctx, strings.Join(labels, "."))
+		// As with a cached wildcard, skip maintenance for an expired
+		// wildcard and let on-demand TLS obtain the exact name.
+		if err == nil && cfg.OnDemand != nil && loadedCert.Expired() {
+			return Certificate{}, fmt.Errorf("wildcard certificate for %s has expired", name)
+		}
 	}
 	if err != nil {
 		return Certificate{}, fmt.Errorf("no matching certificate to load for %s: %w", name, err)
