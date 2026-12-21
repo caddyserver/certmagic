@@ -53,8 +53,10 @@ type ACMEIssuer struct {
 	// issue real, publicly-trusted certificates
 	TestCA string
 
-	// The email address to use when creating or
-	// selecting an existing ACME server account
+	// Email is the address for creating or selecting an ACME account.
+	// If empty, CertMagic checks DefaultACME.Email, a previously
+	// discovered address in this process, then the most recent
+	// account for this CA in storage.
 	Email string
 
 	// The PEM-encoded private key of the ACME

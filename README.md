@@ -171,7 +171,9 @@ The high-level functions in this package (`HTTPS()`, `Listen()`, `ManageSync()`,
 
 #### Providing an email address
 
-Although not strictly required, this is highly recommended best practice. It allows you to receive expiration emails if your certificates are expiring for some reason, and also allows the CA's engineers to potentially get in touch with you if something is wrong. I recommend setting `certmagic.DefaultACME.Email` or always setting the `Email` field of a new `Config` struct.
+Set `certmagic.DefaultACME.Email` before creating issuers, or set `Email` on an individual `certmagic.ACMEIssuer`. If you use different contacts for different customers, specify the address on each issuer.
+
+An empty `Email` lets CertMagic choose an address. It checks the package default, an address previously discovered in this process, and finally the most recent account in storage for that CA. Leaving the field empty does not clear a stored account contact.
 
 
 #### Rate limiting
@@ -266,8 +268,8 @@ cache = certmagic.NewCache(certmagic.CacheOptions{
 			// ...
 		}), nil
 	},
-	...
 })
+defer cache.Stop()
 
 magic := certmagic.New(cache, certmagic.Config{
 	// any customizations you need go here
@@ -473,9 +475,27 @@ If you write a Storage implementation, please add it to the [project wiki](https
 
 All of the certificates in use are de-duplicated and cached in memory for optimal performance at handshake-time. This cache must be backed by persistent storage as described above.
 
-Most applications will not need to interact with certificate caches directly. Usually, the closest you will come is to set the package-wide `certmagic.Default.Storage` variable (before attempting to create any Configs) which defines how the cache is persisted. However, if your use case requires using different storage facilities for different Configs (that's highly unlikely and NOT recommended! Even Caddy doesn't get that crazy), you will need to call `certmagic.NewCache()` and pass in the storage you want to use, then get new `Config` structs with `certmagic.NewWithCache()` and pass in the cache.
+All configs created by `certmagic.NewDefault()` share a private cache. For direct access to cache operations such as `RemoveManaged`, create your own cache up front and keep a reference to it. Set persistent storage on the config or through `certmagic.Default.Storage`.
 
-Again, if you're needing to do this, you've probably over-complicated your application design.
+For an application with a single configuration, the maintenance callback can return the same config used to serve certificates.
+
+```go
+var cfg *certmagic.Config
+cache := certmagic.NewCache(certmagic.CacheOptions{
+	GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) {
+		return cfg, nil
+	},
+})
+defer cache.Stop() // when the application shuts down
+cfg = certmagic.New(cache, certmagic.Config{})
+
+// Use cfg to manage certificates and serve TLS.
+
+// Later, when a domain is removed from the application:
+cache.RemoveManaged([]certmagic.SubjectIssuer{{Subject: "old.example.com"}})
+```
+
+`RemoveManaged` removes matching managed certificates from memory and stops their maintenance in this cache. It leaves the stored assets intact and does not revoke the certificates. If you use on-demand TLS, update your permission policy first so a later handshake cannot load or obtain a certificate for the removed domain.
 
 ## Events
 
@@ -545,6 +565,8 @@ Yes, just call the relevant method on the `Config` to add your own certificate t
 - [`CacheUnmanagedCertificatePEMBytes()`](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#Config.CacheUnmanagedCertificatePEMBytes)
 - [`CacheUnmanagedCertificatePEMFile()`](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#Config.CacheUnmanagedCertificatePEMFile)
 - [`CacheUnmanagedTLSCertificate()`](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#Config.CacheUnmanagedTLSCertificate)
+
+For PEM input, put the leaf certificate first, followed by its intermediates in chain order. Supply the matching private key separately and check the error returned by the cache method. To see which chain a client actually receives, run `openssl s_client -connect example.com:443 -servername example.com -showcerts` with your hostname. If multiple certificates cover that name, compare the served leaf with the one you loaded.
 
 Keep in mind that unmanaged certificates are (obviously) not renewed for you, so you'll have to replace them when you do. However, OCSP stapling is performed even for unmanaged certificates that qualify.
 
