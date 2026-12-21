@@ -500,7 +500,7 @@ func TestRenewAtPeerAlreadyRenewed(t *testing.T) {
 	const name = "peer.example"
 	ctx := t.Context()
 	cfg, _, _, _ := testLocalCacheConfig(t)
-	issuer := &fakeIssuer{key: "peer"}
+	issuer := new(policyIssuer)
 	cfg.Issuers = []Issuer{issuer}
 	cfg.OCSP.DisableStapling = true
 	cfg.certCache.SetOptions(CacheOptions{GetConfigForCert: func(Certificate) (*Config, error) { return cfg, nil }})
@@ -525,7 +525,7 @@ func TestRenewAtPeerAlreadyRenewed(t *testing.T) {
 		t.Fatal(err)
 	}
 	certs := cfg.certCache.AllMatchingCertificates(name)
-	if len(certs) != 1 || certs[0].Leaf.Equal(old.Leaf) || issuer.issued {
+	if len(certs) != 1 || certs[0].Leaf.Equal(old.Leaf) || issuer.calls.Load() != 0 {
 		t.Fatal("expected to reload the peer's replacement without issuing")
 	}
 }
