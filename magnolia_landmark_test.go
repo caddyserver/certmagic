@@ -18,74 +18,84 @@ package certmagic
 
 import (
 	"bytes"
-	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"errors"
-	"os"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/mholt/acmez/v3/acme"
 )
 
-// TestMagnoliaLandmark requires the optional alternate API in mholt/acmez#68.
-// Use a local module replacement and allow time for the next landmark:
-// CERTMAGIC_TEST_MAGNOLIA=landmark go test -tags acmez_mtc -timeout 90m -count=1 -v -run '^TestMagnoliaLandmark$' .
+// Requires the optional alternate API in mholt/acmez#68.
 func TestMagnoliaLandmark(t *testing.T) {
-	if testing.Short() || os.Getenv("CERTMAGIC_TEST_MAGNOLIA") != "landmark" {
-		t.Skip("set CERTMAGIC_TEST_MAGNOLIA=landmark for live issuance and deferred retrieval")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 85*time.Minute)
-	defer cancel()
-	issuer := magnoliaIssuer(t)
-	standalone, keyPEM := issueMagnolia(t, ctx, issuer, StandardKeyGenerator{KeyType: MLDSA44})
-	if len(standalone.OptionalAlternates) == 0 || len(standalone.TrustAnchorID) == 0 ||
-		len(standalone.TrustAnchorGroups) == 0 {
-		t.Fatal("missing standalone trust anchor metadata or optional alternate")
-	}
-	account, err := issuer.loadAccount(ctx, standalone.CA, issuer.getEmail())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if account.Location != standalone.Account {
-		t.Fatal("loaded a different ACME account")
-	}
+	standalone, landmark := magnoliaFixture(t, "standalone"), magnoliaFixture(t, "landmark")
+	var polls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/pem-certificate-chain-with-properties")
+		switch r.URL.Path {
+		case "/directory":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"newNonce":"http://%s/nonce","newAccount":"http://%s/account","newOrder":"http://%s/order"}`, r.Host, r.Host, r.Host)
+		case "/nonce":
+			w.Header().Set("Replay-Nonce", "bm9uY2U")
+		case "/cert":
+			w.Header().Set("Link", `</landmark>;rel="acme-optional-alternate"`)
+			w.Write(standalone)
+		case "/landmark":
+			if polls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "3285")
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.Write(landmark)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	issuer := NewACMEIssuer(&Config{Storage: &FileStorage{Path: t.TempDir()}, Logger: defaultTestLogger}, ACMEIssuer{CA: srv.URL + "/directory"})
 	client, err := issuer.newBasicACMEClient()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for {
-		chains, err := client.GetCertificateChain(ctx, account, standalone.OptionalAlternates[0])
-		var pending *acme.CertificatePendingError
-		if errors.As(err, &pending) {
-			delay := time.Until(pending.RetryAfter)
-			if delay <= 0 {
-				delay = time.Minute
-			}
-			t.Logf("landmark pending, retrying in %v", delay)
-			select {
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			case <-time.After(delay):
-				continue
-			}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := acme.Account{PrivateKey: key, Location: srv.URL + "/account"}
+	ctx := t.Context()
+	chains, err := client.GetCertificateChain(ctx, account, srv.URL+"/cert")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chains) != 1 || len(chains[0].OptionalAlternates) != 1 || polls.Load() != 0 {
+		t.Fatal("expected one certificate and one deferred alternate")
+	}
+	first := chains[0]
+	url := first.OptionalAlternates[0]
+	_, err = client.GetCertificateChain(ctx, account, url)
+	var pending *acme.CertificatePendingError
+	if !errors.As(err, &pending) || pending.RetryAfter.IsZero() {
+		t.Fatalf("expected pending certificate with retry time, got %v", err)
+	}
+	// Simulate the next poll without waiting for a real landmark.
+	chains, err = client.GetCertificateChain(ctx, account, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chains) != 1 || bytes.Equal(first.ChainPEM, chains[0].ChainPEM) {
+		t.Fatal("expected a distinct landmark certificate")
+	}
+	for i, c := range []acme.Certificate{first, chains[0]} {
+		want := []string{"84854c868d1f02", "84854c868d1f0201011b"}[i]
+		if fmt.Sprintf("%x", c.TrustAnchorID) != want || len(c.TrustAnchorGroups) == 0 {
+			t.Fatalf("unexpected trust anchor metadata for %x", c.TrustAnchorID)
 		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(chains) == 0 {
-			t.Fatal("empty landmark response")
-		}
-		landmark := chains[0]
-		// A landmark-relative trust anchor ID is caID.1.logNumber.landmark.
-		suffix, ok := bytes.CutPrefix(landmark.TrustAnchorID, standalone.TrustAnchorID)
-		if !ok || len(suffix) < 3 || suffix[0] != 1 || len(landmark.TrustAnchorGroups) == 0 {
-			t.Fatalf("unexpected landmark trust anchor %x for CA %x", landmark.TrustAnchorID, standalone.TrustAnchorID)
-		}
-		if bytes.Equal(landmark.ChainPEM, standalone.ChainPEM) {
-			t.Fatal("alternate returned the standalone certificate")
-		}
-		checkMagnoliaCertificate(t, ctx, landmark.ChainPEM, keyPEM)
-		t.Logf("standalone ID %x, landmark ID %x", standalone.TrustAnchorID, landmark.TrustAnchorID)
-		return
+		checkMagnoliaCertificate(t, ctx, c.ChainPEM, magnoliaFixture(t, "key"))
 	}
 }

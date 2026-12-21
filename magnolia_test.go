@@ -22,105 +22,38 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/pem"
 	"net"
-	"net/http"
 	"os"
 	"testing"
 	"time"
-
-	"github.com/mholt/acmez/v3/acme"
 )
 
-// TestMagnoliaACME exercises Magnolia's experimental Insecure issuer.
-// It skips domain validation and its certificates are untrusted.
-// https://groups.google.com/a/chromium.org/g/mtcs/c/7Xz6gkc2KJs/m/1-ByDszZEAAJ
-//
-// CERTMAGIC_TEST_MAGNOLIA=directory go test -count=1 -run '^TestMagnoliaACME$'
-// CERTMAGIC_TEST_MAGNOLIA=issue go test -count=1 -run '^TestMagnoliaACME$'
-// CERTMAGIC_TEST_MAGNOLIA=issue-mldsa44 go test -count=1 -run '^TestMagnoliaACME$'
-//
-// Issuance requires Go 1.27+ to parse the RELATIVE-OID in the issuer
-// name (golang/go#75260). It registers a disposable account.
-// No mode modifies the system trust store or default issuers.
-func TestMagnoliaACME(t *testing.T) {
-	mode := os.Getenv("CERTMAGIC_TEST_MAGNOLIA")
-	if testing.Short() {
-		t.Skip("skipping live Magnolia test in short mode")
+// The fixtures use Magnolia's experimental certificate responses with a
+// random test-only ML-DSA-44 public key substituted in both leaves. This
+// invalidates the Merkle proofs. Never use key.pem outside these tests.
+func TestMagnoliaCertificates(t *testing.T) {
+	for _, name := range []string{"standalone", "landmark"} {
+		t.Run(name, func(t *testing.T) {
+			properties, chain := pem.Decode(magnoliaFixture(t, name))
+			if properties == nil || properties.Type != "CERTIFICATE PROPERTIES" {
+				t.Fatal("missing certificate properties")
+			}
+			checkMagnoliaCertificate(t, t.Context(), chain, magnoliaFixture(t, "key"))
+		})
 	}
-	kg := DefaultKeyGenerator
-	switch mode {
-	case "directory", "issue":
-	case "issue-mldsa44":
-		kg = StandardKeyGenerator{KeyType: MLDSA44}
-	default:
-		t.Skip("set CERTMAGIC_TEST_MAGNOLIA to directory, issue or issue-mldsa44 for the live Magnolia test")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
-	defer cancel()
-	issuer := magnoliaIssuer(t)
-	client, err := issuer.newBasicACMEClient()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir, err := client.GetDirectory(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dir.NewAccount == "" || dir.NewOrder == "" || dir.NewNonce == "" {
-		t.Fatalf("incomplete ACME directory: %+v", dir)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, dir.NewNonce, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || resp.Header.Get("Replay-Nonce") == "" {
-		t.Fatalf("newNonce: %s, expected HTTP 200 with Replay-Nonce", resp.Status)
-	}
-	t.Logf("directory and nonce OK, ARI endpoint %q", dir.RenewalInfo)
-	if mode == "directory" {
-		return
-	}
-
-	issueMagnolia(t, ctx, issuer, kg)
 }
 
-func magnoliaIssuer(t *testing.T) *ACMEIssuer {
+func magnoliaFixture(t *testing.T, name string) []byte {
 	t.Helper()
-	cfg := &Config{Storage: &FileStorage{Path: t.TempDir()}, Logger: defaultTestLogger}
-	return NewACMEIssuer(cfg, ACMEIssuer{
-		CA:          "https://acme.insecure.exp.magnolia-ca.dev/directory",
-		DNS01Solver: magnoliaSolver{},
-	})
+	b, err := os.ReadFile("testdata/magnolia/" + name + ".pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 const magnoliaName = "certmagic.example.com"
-
-func issueMagnolia(t *testing.T, ctx context.Context, issuer *ACMEIssuer, kg KeyGenerator) (acme.Certificate, []byte) {
-	t.Helper()
-	key, err := kg.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	csr, err := issuer.config.generateCSR(key, []string{magnoliaName}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	issued, err := issuer.Issue(ctx, csr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyPEM, err := PEMEncodePrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkMagnoliaCertificate(t, ctx, issued.Certificate, keyPEM)
-	return issued.Metadata.(acme.Certificate), keyPEM
-}
 
 func checkMagnoliaCertificate(t *testing.T, ctx context.Context, chain, keyPEM []byte) {
 	t.Helper()
@@ -135,7 +68,7 @@ func checkMagnoliaCertificate(t *testing.T, ctx context.Context, chain, keyPEM [
 	if err != nil || len(rest) != 0 || !alg.Algorithm.Equal(mtcProof) {
 		t.Fatalf("expected an MTC proof, got signature algorithm %x", loaded.Leaf.RawSignatureAlgorithm)
 	}
-	t.Logf("issued %s certificate from %s", loaded.Leaf.PublicKeyAlgorithm, loaded.Leaf.Issuer)
+
 	testMagnoliaHandshake(t, ctx, loaded, magnoliaName)
 }
 
@@ -149,7 +82,7 @@ func testMagnoliaHandshake(t *testing.T, ctx context.Context, loaded Certificate
 	defer a.Close()
 	defer b.Close()
 	server := tls.Server(a, &tls.Config{Certificates: []tls.Certificate{loaded.Certificate}})
-	client := tls.Client(b, &tls.Config{ServerName: name, RootCAs: roots, MinVersion: tls.VersionTLS13})
+	client := tls.Client(b, &tls.Config{Time: func() time.Time { return loaded.Leaf.NotBefore.Add(time.Hour) }, ServerName: name, RootCAs: roots, MinVersion: tls.VersionTLS13})
 	done := make(chan error, 1)
 	go func() { done <- server.HandshakeContext(ctx) }()
 	if err := client.HandshakeContext(ctx); err != nil {
@@ -159,10 +92,3 @@ func testMagnoliaHandshake(t *testing.T, ctx context.Context, loaded Certificate
 		t.Fatal(err)
 	}
 }
-
-// The experimental service approves challenges without DNS updates.
-// Supply only a DNS solver so the test never starts a public listener.
-type magnoliaSolver struct{}
-
-func (magnoliaSolver) Present(context.Context, acme.Challenge) error { return nil }
-func (magnoliaSolver) CleanUp(context.Context, acme.Challenge) error { return nil }
