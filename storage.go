@@ -15,6 +15,7 @@
 package certmagic
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -198,6 +199,7 @@ type KeyInfo struct {
 // storeTx saves a set of related values and attempts to restore the
 // previous set on a write error. Callers must coordinate concurrent writers.
 // A crash or storage failure during rollback can still leave a partial set.
+// Values that can't be restored are deleted instead.
 func storeTx(ctx context.Context, s Storage, all []keyValue) error {
 	// Snapshot every key before writing. Only a missing key is safe
 	// to delete on rollback. An unreadable key may still hold valid data.
@@ -227,11 +229,22 @@ func storeTx(ctx context.Context, s Storage, all []keyValue) error {
 		// A backend can return an error after committing the failed write.
 		for j := i; j >= 0; j-- {
 			key := all[j].key
+			// Only undo our own write, which may be incomplete. If our lock
+			// expired while storage was stalled, another instance may have
+			// saved a newer set already, and mixing in ours would break it.
+			current, loadErr := s.Load(restoreCtx, key)
+			if errors.Is(loadErr, fs.ErrNotExist) || (loadErr == nil && !bytes.HasPrefix(all[j].value, current)) {
+				continue
+			}
 			var restoreErr error
-			if value, existed := previous[key]; existed {
+			value, existed := previous[key]
+			if existed {
 				restoreErr = s.Store(restoreCtx, key, value)
-			} else {
-				restoreErr = s.Delete(restoreCtx, key)
+			}
+			if !existed || restoreErr != nil {
+				// A certificate is obtained again if its assets are incomplete,
+				// but not if it has a key that doesn't belong to it.
+				restoreErr = errors.Join(restoreErr, s.Delete(restoreCtx, key))
 			}
 			if restoreErr != nil {
 				errs = append(errs, fmt.Errorf("restoring %s: %w", key, restoreErr))
