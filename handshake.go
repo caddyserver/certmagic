@@ -657,9 +657,13 @@ func (cfg *Config) handshakeMaintenance(ctx context.Context, hello *tls.ClientHe
 				zap.Time("next_update", cert.ocsp.NextUpdate))
 		}
 
-		// our copy of cert has the new OCSP staple, so replace it in the cache
+		// Only update the staple. The certificate may have left the cache during the fetch.
 		cfg.certCache.mu.Lock()
-		cfg.certCache.cache[cert.hash] = cert
+		if current, ok := cfg.certCache.cache[cert.hash]; ok {
+			current.ocsp = cert.ocsp
+			current.OCSPStaple = cert.OCSPStaple
+			cfg.certCache.cache[cert.hash] = current
+		}
 		cfg.certCache.mu.Unlock()
 	}
 
