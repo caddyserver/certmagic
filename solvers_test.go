@@ -16,7 +16,10 @@ package certmagic
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"net"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 	"time"
@@ -324,5 +327,72 @@ func TestTryListen(t *testing.T) {
 	_, err = robustTryListen(fakeName)
 	if err == nil {
 		t.Fatalf("robustTryListen(%q) should have failed", fakeName)
+	}
+}
+
+// Skip the local listeners so the peer must solve the challenge from storage.
+type noopChallengeSolver struct{}
+
+func (noopChallengeSolver) Present(context.Context, acme.Challenge) error { return nil }
+func (noopChallengeSolver) CleanUp(context.Context, acme.Challenge) error { return nil }
+
+func TestDistributedChallengeRetry(t *testing.T) {
+	const domain = "retry.example.test"
+	const staging = "https://staging.example.test/directory"
+
+	for _, typ := range []string{acme.ChallengeTypeHTTP01, acme.ChallengeTypeTLSALPN01} {
+		t.Run(typ, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			cfg := &Config{Storage: &FileStorage{Path: dir}}
+			issuer := NewACMEIssuer(cfg, ACMEIssuer{CA: dummyCA, TestCA: staging})
+			peer := &Config{Storage: &FileStorage{Path: dir}}
+			reader := NewACMEIssuer(peer, ACMEIssuer{CA: dummyCA})
+			peer.Issuers = []Issuer{reader}
+
+			// An initial attempt, staging retry, and return to production
+			// should all be solvable by a peer that only knows the primary CA.
+			for i, directory := range []string{dummyCA, staging, dummyCA} {
+				client, err := issuer.newACMEClient(directory == staging)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if client.Directory != directory {
+					t.Fatalf("got directory %q, want %q", client.Directory, directory)
+				}
+				// Bypass solverWrapper, which would make the token available in
+				// process memory and mask a mismatch in the storage keys.
+				solver := client.ChallengeSolvers[typ].(solverWrapper).Solver.(distributedSolver)
+				solver.solver = noopChallengeSolver{}
+				chal := acme.Challenge{
+					Type:             typ,
+					Identifier:       acme.Identifier{Type: "dns", Value: domain},
+					Token:            "token" + strconv.Itoa(i),
+					KeyAuthorization: "authorization" + strconv.Itoa(i),
+				}
+				if err := solver.Present(ctx, chal); err != nil {
+					t.Fatal(err)
+				}
+				switch typ {
+				case acme.ChallengeTypeHTTP01:
+					req := httptest.NewRequest("GET", "http://"+domain+chal.HTTP01ResourcePath(), nil)
+					rec := httptest.NewRecorder()
+					if !reader.HandleHTTPChallenge(rec, req) || rec.Body.String() != chal.KeyAuthorization {
+						t.Fatalf("HTTP challenge for %s: got %q, want %q", directory, rec.Body.String(), chal.KeyAuthorization)
+					}
+				case acme.ChallengeTypeTLSALPN01:
+					cert, distributed, err := peer.getTLSALPNChallengeCert(&tls.ClientHelloInfo{ServerName: domain})
+					if err != nil || !distributed || cert == nil {
+						t.Fatalf("TLS-ALPN challenge for %s: distributed=%v, err=%v", directory, distributed, err)
+					}
+				}
+				if err := solver.CleanUp(ctx, chal); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := peer.getACMEChallengeInfo(ctx, domain, true); !errors.Is(err, errNoACMEChallengeInfo) {
+					t.Fatalf("lookup after cleanup: got %v, want no active challenge", err)
+				}
+			}
+		})
 	}
 }
