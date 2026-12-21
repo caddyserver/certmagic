@@ -38,6 +38,8 @@ type CSRCustomizer interface {
 type CSRConfig struct {
 	// Subject sets the distinguished name. A descriptive CommonName does
 	// not change the managed identifier or replace its subjectAltName.
+	// ACME CAs usually treat CommonName as another requested name, so with
+	// those it must be empty or the managed identifier.
 	Subject pkix.Name
 
 	// ExtraExtensions adds requested extensions. Each OID must be unique
