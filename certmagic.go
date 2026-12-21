@@ -266,13 +266,20 @@ func ManageAsync(ctx context.Context, domainNames []string) error {
 // specify your own DecisionFunc.
 type OnDemandConfig struct {
 	// If set, this function will be called to determine
-	// whether a certificate can be obtained or renewed
+	// whether a certificate can be loaded, obtained or renewed
 	// for the given name. If an error is returned, the
 	// request will be denied. IDNs will be given as
 	// punycode. To distinguish an explicit policy denial
 	// from a failure to evaluate the policy, return or
 	// wrap ErrCertDenied for the denial.
 	DecisionFunc func(ctx context.Context, name string) error
+
+	// LoadBeforeDecision allows a stored certificate (including a wildcard)
+	// to be loaded without consulting DecisionFunc. Obtaining or renewing
+	// a certificate still requires permission. Enable this only if serving
+	// existing certificates without permission is acceptable and storage
+	// can handle lookups for arbitrary server names.
+	LoadBeforeDecision bool
 
 	// Sources for getting new, unmanaged certificates.
 	// They will be invoked only during TLS handshakes

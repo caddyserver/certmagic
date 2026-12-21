@@ -328,8 +328,11 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 	// By this point, we need to load or obtain a certificate. If a swarm of requests comes in for the same
 	// domain, avoid pounding manager or storage thousands of times simultaneously. We use a similar sync
 	// strategy for obtaining certificate during handshake.
+	// A permission-first handshake must not inherit a storage-first result
+	// from a concurrent handshake for the same name (e.g. during reload).
+	key := certLoadKey{name: name, loadBeforeDecision: cfg.OnDemand != nil && cfg.OnDemand.LoadBeforeDecision}
 	certLoadWaitChansMu.Lock()
-	waiter, ok := certLoadWaitChans[name]
+	waiter, ok := certLoadWaitChans[key]
 	if ok {
 		// another goroutine is already loading the cert; just wait
 		certLoadWaitChansMu.Unlock()
@@ -357,7 +360,7 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 
 	// no other goroutine is currently trying to load this cert
 	waiter = &certLoadWaiter{done: make(chan struct{})}
-	certLoadWaitChans[name] = waiter
+	certLoadWaitChans[key] = waiter
 	certLoadWaitChansMu.Unlock()
 
 	// unblock others and clean up when we're done
@@ -370,7 +373,7 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 			waiter.cert, waiter.err = retCert, retErr
 		}
 		close(waiter.done)
-		delete(certLoadWaitChans, name)
+		delete(certLoadWaitChans, key)
 		certLoadWaitChansMu.Unlock()
 	}()
 
@@ -386,9 +389,9 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 		return externalCert, nil
 	}
 
-	// Make sure a certificate is allowed for the given name. If not, it doesn't make sense
-	// to try loading one from storage (issue #185) or obtaining one from an issuer.
-	if err := cfg.checkIfCertShouldBeObtained(ctx, name, false); err != nil {
+	// By default, reject disallowed names before hitting storage (#185).
+	// Only the decision callback can be deferred, never name validation.
+	if err := cfg.checkOnDemandPermission(ctx, name, true); err != nil {
 		return Certificate{}, fmt.Errorf("certificate is not allowed for server name %s: %w", name, err)
 	}
 
@@ -417,6 +420,10 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 		loadedCert, err := cfg.loadCertFromStorage(ctx, logger, hello)
 		if err == nil {
 			return loadedCert, nil
+		}
+		if !loadedCert.Empty() {
+			// Maintenance failed after a successful load. Do not retry issuance.
+			return Certificate{}, err
 		}
 		logger.Debug("did not load cert from storage",
 			zap.String("server_name", hello.ServerName),
@@ -507,13 +514,18 @@ func (cfg *Config) loadCertFromStorage(ctx context.Context, logger *zap.Logger, 
 		zap.Bool("managed", loadedCert.managed),
 		zap.Time("expiration", expiresAt(loadedCert.Leaf)),
 		zap.String("hash", loadedCert.hash))
-	loadedCert, err = cfg.handshakeMaintenance(ctx, hello, loadedCert)
+	maintained, err := cfg.handshakeMaintenance(ctx, hello, loadedCert)
 	if err != nil {
+		if cfg.OnDemand != nil && cfg.OnDemand.LoadBeforeDecision {
+			// Return the original certificate with the error to distinguish
+			// a denied renewal from a storage miss.
+			return loadedCert, err
+		}
 		logger.Error("maintaining newly-loaded certificate",
 			zap.String("server_name", name),
 			zap.Error(err))
 	}
-	return loadedCert, nil
+	return maintained, nil
 }
 
 // optionalMaintenance will perform maintenance on the certificate (if necessary) and
@@ -538,11 +550,10 @@ func (cfg *Config) optionalMaintenance(ctx context.Context, log *zap.Logger, cer
 	return cert, nil
 }
 
-// checkIfCertShouldBeObtained checks to see if an on-demand TLS certificate
-// should be obtained for a given domain based upon the config settings. If
-// a non-nil error is returned, do not issue a new certificate for name.
-func (cfg *Config) checkIfCertShouldBeObtained(ctx context.Context, name string, requireOnDemand bool) error {
-	if requireOnDemand && cfg.OnDemand == nil {
+// checkOnDemandPermission checks the name before a storage lookup (forLoad)
+// or before obtaining or renewing an on-demand certificate.
+func (cfg *Config) checkOnDemandPermission(ctx context.Context, name string, forLoad bool) error {
+	if !forLoad && cfg.OnDemand == nil {
 		return fmt.Errorf("not configured for on-demand certificate issuance")
 	}
 	if !SubjectQualifiesForCert(name) {
@@ -550,6 +561,9 @@ func (cfg *Config) checkIfCertShouldBeObtained(ctx context.Context, name string,
 	}
 	if cfg.OnDemand != nil {
 		if cfg.OnDemand.DecisionFunc != nil {
+			if forLoad && cfg.OnDemand.LoadBeforeDecision {
+				return nil
+			}
 			if err := cfg.OnDemand.DecisionFunc(ctx, name); err != nil {
 				return fmt.Errorf("decision func: %w", err)
 			}
@@ -586,6 +600,14 @@ func (cfg *Config) obtainOnDemandCertificate(ctx context.Context, hello *tls.Cli
 	name, err := cfg.getNameFromClientHello(hello)
 	if err != nil {
 		return Certificate{}, err
+	}
+
+	// Check here so this also covers a cached certificate whose assets
+	// disappeared from storage before renewal.
+	if cfg.OnDemand != nil && cfg.OnDemand.LoadBeforeDecision {
+		if err := cfg.checkOnDemandPermission(ctx, name, false); err != nil {
+			return Certificate{}, fmt.Errorf("certificate is not allowed for server name %s: %w", name, err)
+		}
 	}
 
 	// We must protect this process from happening concurrently, so synchronize.
@@ -641,6 +663,7 @@ func (cfg *Config) obtainOnDemandCertificate(ctx context.Context, hello *tls.Cli
 		cert, err = cfg.loadCertFromStorage(ctx, log, hello)
 		if err != nil {
 			log.Error("loading newly-obtained certificate from storage", zap.String("server_name", name), zap.Error(err))
+			cert = Certificate{}
 		}
 	}
 
@@ -838,7 +861,7 @@ func (cfg *Config) renewDynamicCertificate(ctx context.Context, hello *tls.Clien
 		defer cancel()
 
 		// Make sure a certificate for this name should be renewed on-demand
-		err := cfg.checkIfCertShouldBeObtained(ctx, name, true)
+		err := cfg.checkOnDemandPermission(ctx, name, false)
 		if err != nil {
 			// if not, remove from cache (it will be deleted from storage later)
 			cfg.certCache.mu.Lock()
@@ -1038,6 +1061,11 @@ var (
 	obtainCertWaitChansMu sync.Mutex
 )
 
+type certLoadKey struct {
+	name               string
+	loadBeforeDecision bool
+}
+
 // certLoadWaiter coordinates concurrent certificate loading for the same name.
 // The leader populates the result and closes the channel; waiters read the result
 // after the channel is closed. This allows externally-managed certificates (which
@@ -1050,7 +1078,7 @@ type certLoadWaiter struct {
 
 // TODO: this lockset should probably be per-cache
 var (
-	certLoadWaitChans   = make(map[string]*certLoadWaiter)
+	certLoadWaitChans   = make(map[certLoadKey]*certLoadWaiter)
 	certLoadWaitChansMu sync.Mutex
 )
 

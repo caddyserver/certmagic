@@ -268,7 +268,7 @@ func TestGetCertDuringHandshakeWaiterErrorPropagation(t *testing.T) {
 	// wait until the leader has registered itself in the wait queue
 	for {
 		certLoadWaitChansMu.Lock()
-		_, registered := certLoadWaitChans[serverName]
+		_, registered := certLoadWaitChans[certLoadKey{name: serverName}]
 		certLoadWaitChansMu.Unlock()
 		if registered {
 			break
