@@ -17,6 +17,7 @@ package certmagic
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -66,8 +67,16 @@ func (iss *ACMEIssuer) newACMEClientWithAccount(ctx context.Context, useTestCA, 
 			zap.Strings("contact", account.Contact),
 			zap.String("location", account.Location))
 
+		signer := iss.AccountKey
 		// synchronize this so the account is only created once
 		acctLockKey := accountRegLockKey(account)
+		if signer != nil {
+			id, err := signerAccountID(client.Directory, signer)
+			if err != nil {
+				return nil, err
+			}
+			acctLockKey = "register_acme_signer_" + id
+		}
 		err = acquireLock(ctx, iss.config.Storage, acctLockKey)
 		if err != nil {
 			return nil, fmt.Errorf("locking account registration: %v", err)
@@ -84,6 +93,20 @@ func (iss *ACMEIssuer) newACMEClientWithAccount(ctx context.Context, useTestCA, 
 			return nil, err
 		}
 
+		// A signer can already have an account even on an empty store.
+		// Only an explicit accountDoesNotExist response permits registration.
+		if account.Status == "" && signer != nil {
+			existing, lookupErr := iss.lookupSignerAccount(ctx, client.Client, signer)
+			if lookupErr == nil {
+				account = existing
+			} else {
+				var problem acme.Problem
+				if !errors.As(lookupErr, &problem) || problem.Type != acme.ProblemTypeAccountDoesNotExist {
+					return nil, lookupErr
+				}
+			}
+		}
+
 		// if we are the only or first one waiting for this account, then proceed to register it while we have the lock
 		if account.Status == "" {
 			if iss.NewAccountFunc != nil {
@@ -93,6 +116,10 @@ func (iss *ACMEIssuer) newACMEClientWithAccount(ctx context.Context, useTestCA, 
 				iss.mu.Unlock()
 				if err != nil {
 					return nil, fmt.Errorf("account pre-registration callback: %v", err)
+				}
+				if signer != nil {
+					// Registration must use the key we looked up and locked.
+					account.PrivateKey = signer
 				}
 			}
 
@@ -144,7 +171,11 @@ func (iss *ACMEIssuer) newACMEClientWithAccount(ctx context.Context, useTestCA, 
 				zap.String("status", account.Status))
 
 			// persist the account to storage
-			err = iss.saveAccount(ctx, client.Directory, account)
+			if signer != nil {
+				err = iss.saveSignerAccount(ctx, client.Directory, account)
+			} else {
+				err = iss.saveAccount(ctx, client.Directory, account)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("could not save account %v: %v", account.Contact, err)
 			}

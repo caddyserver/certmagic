@@ -469,6 +469,23 @@ The easiest way to change the storage being used is to set `certmagic.Default.St
 If you write a Storage implementation, please add it to the [project wiki](https://github.com/caddyserver/certmagic/wiki/Storage-Implementations) so people can find it!
 
 
+### Externally managed ACME account keys
+
+If an HSM or KMS holds your ACME account key, supply a [`crypto.Signer`](https://pkg.go.dev/crypto#Signer) with a stable RSA or ECDSA public key. For example, given a CertMagic config `cfg` and a concurrency-safe `signer` from your provider:
+
+```go
+issuer := certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{
+    CA:         certmagic.LetsEncryptProductionCA,
+    Email:      "admin@example.com",
+    AccountKey: signer,
+})
+cfg.Issuers = []certmagic.Issuer{issuer}
+```
+
+CertMagic looks up the account and registers it if the CA reports that it does not exist. To look up an existing account without registering it, use `issuer.GetAccountWithKey(ctx, signer)`. Supply the signer on each startup. CertMagic stores only the registration metadata for that account, separately for each directory URL and public key. The same signer is used for staging retries when a test CA is configured.
+
+Use either `AccountKey` or `AccountKeyPEM`. ECDSA signers must return ASN.1 DER signatures. The provider manages account key rotation. This option leaves certificate private key generation and storage unchanged.
+
 ## Cache
 
 All of the certificates in use are de-duplicated and cached in memory for optimal performance at handshake-time. This cache must be backed by persistent storage as described above.
