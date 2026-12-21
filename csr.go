@@ -50,7 +50,10 @@ type CSRConfig struct {
 func (cfg *Config) csrForIssuer(ctx context.Context, issuer Issuer, name string, key crypto.PrivateKey, original *x509.CertificateRequest) (*x509.CertificateRequest, error) {
 	customizer, ok := issuer.(CSRCustomizer)
 	if !ok {
-		// HACK: ZeroSSL's API requires the CommonName to be omitted from the SANs.
+		// HACK: ZeroSSL's API currently requires CommonName to be set, and requires it be
+		// distinct from SANs. If this was a cert it would violate the BRs, but their certs
+		// are compliant, so their CSR requirements just needlessly add friction, complexity,
+		// and inefficiency for clients. CommonName has been deprecated for 25+ years.
 		// CSRCustomizer preserves the SAN extension, so regenerate the CSR
 		// to move the name into the CommonName when it fits.
 		if issuer.IssuerKey() == zerosslIssuerKey {
