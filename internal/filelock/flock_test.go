@@ -14,7 +14,7 @@
 
 //go:build linux || darwin || freebsd || openbsd || netbsd || dragonfly
 
-package certmagic
+package filelock
 
 import (
 	"context"
@@ -30,57 +30,34 @@ import (
 func TestNativeLocks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	a := &FileStorage{Path: t.TempDir(), UseNativeLocks: true}
-	b := &FileStorage{Path: a.Path, UseNativeLocks: true}
-	const key = "issuance_example.com"
-	if err := a.Lock(ctx, key); err != nil {
+	filename := filepath.Join(t.TempDir(), "locks", "test")
+	a, err := Acquire(ctx, filename)
+	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if _, ok := nativeLocks.Load(nativeLockKey{a, key}); ok {
-			a.Unlock(ctx, key)
-		}
-	}()
-	for _, s := range []*FileStorage{a, b} {
-		if ok, err := s.TryLock(ctx, key); err != nil || ok {
-			t.Fatalf("contended TryLock = %v, %v", ok, err)
-		}
-	}
-	if err := b.Unlock(ctx, key); err == nil {
-		t.Fatal("another instance released our lock")
+	if lock, err := TryAcquire(ctx, filename); lock != nil || err != nil {
+		t.Fatalf("contended TryAcquire = %v, %v", lock, err)
 	}
 	short, stop := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer stop()
-	if err := b.Lock(short, key); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("contended Lock = %v", err)
+	if _, err := Acquire(short, filename); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("contended Acquire = %v", err)
 	}
-	if ok, err := b.TryLock(short, "free"); ok || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("canceled TryLock = %v, %v", ok, err)
+	if lock, err := TryAcquire(short, "free"); lock != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("canceled TryAcquire = %v, %v", lock, err)
 	}
-	checkIndependent := func(s *FileStorage, name string) {
-		t.Helper()
-		if ok, err := s.TryLock(ctx, name); !ok || err != nil {
-			t.Fatalf("independent TryLock = %v, %v", ok, err)
-		}
-		if err := s.Unlock(ctx, name); err != nil {
-			t.Fatal(err)
-		}
-	}
-	checkIndependent(b, "other")
-	checkIndependent(&FileStorage{Path: t.TempDir(), UseNativeLocks: true}, key)
-
-	filename := filepath.Join(a.lockDir(), key+".flock")
 	before, err := os.Stat(filename)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Unlock(ctx, key); err != nil {
+	if err := a.Release(); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := b.TryLock(ctx, key); !ok || err != nil {
-		t.Fatalf("reacquire = %v, %v", ok, err)
+	b, err := TryAcquire(ctx, filename)
+	if err != nil || b == nil {
+		t.Fatalf("reacquire = %v, %v", b, err)
 	}
-	if err := b.Unlock(ctx, key); err != nil {
+	if err := b.Release(); err != nil {
 		t.Fatal(err)
 	}
 	if after, err := os.Stat(filename); err != nil || !os.SameFile(before, after) {
@@ -92,19 +69,22 @@ func TestNativeLockProcessExit(t *testing.T) {
 	const key = "shared"
 	const env = "CERTMAGIC_TEST_NATIVE_LOCK_DIR"
 	if dir := os.Getenv(env); dir != "" {
-		s := &FileStorage{Path: dir, UseNativeLocks: true}
-		if ok, err := s.TryLock(t.Context(), key); !ok || err != nil {
-			t.Fatalf("child lock = %v, %v", ok, err)
+		filename := filepath.Join(dir, key)
+		holder, err := TryAcquire(t.Context(), filename)
+		if holder == nil || err != nil {
+			t.Fatalf("child lock = %v, %v", holder, err)
 		}
+		defer holder.Release()
 		os.Stdout.Write([]byte{1})
 		io.Copy(io.Discard, os.Stdin)
 		return
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	s := &FileStorage{Path: t.TempDir(), UseNativeLocks: true}
+	dir := t.TempDir()
+	filename := filepath.Join(dir, key)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNativeLockProcessExit$")
-	cmd.Env = append(os.Environ(), env+"="+s.Path)
+	cmd.Env = append(os.Environ(), env+"="+dir)
 	cmd.Stderr = os.Stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -130,10 +110,10 @@ func TestNativeLockProcessExit(t *testing.T) {
 	}
 	// A pause longer than the old heartbeat timeout must not allow takeover.
 	old := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(filepath.Join(s.lockDir(), key+".flock"), old, old); err != nil {
+	if err := os.Chtimes(filename, old, old); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := s.TryLock(ctx, key); ok || err != nil {
+	if ok, err := TryAcquire(ctx, filename); ok != nil || err != nil {
 		t.Fatalf("lock held by child = %v, %v", ok, err)
 	}
 	if err := cmd.Process.Kill(); err != nil {
@@ -142,10 +122,11 @@ func TestNativeLockProcessExit(t *testing.T) {
 	if err := cmd.Wait(); err == nil {
 		t.Fatal("expected killed child")
 	}
-	if ok, err := s.TryLock(ctx, key); !ok || err != nil {
+	ok, err := TryAcquire(ctx, filename)
+	if ok == nil || err != nil {
 		t.Fatalf("lock after process death = %v, %v", ok, err)
 	}
-	if err := s.Unlock(ctx, key); err != nil {
+	if err := ok.Release(); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -14,42 +14,31 @@
 
 //go:build linux || darwin || freebsd || openbsd || netbsd || dragonfly
 
-package certmagic
+package filelock
 
 import (
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// Retain each open file until its owner releases it. Independent opens
-// contend even within one process. Keep FileStorage itself copyable.
-var nativeLocks sync.Map // nativeLockKey -> *os.File
-
-type nativeLockKey struct {
-	storage *FileStorage
-	name    string
-}
-
-func (s *FileStorage) nativeLock(ctx context.Context, name string, wait bool) (bool, error) {
+func acquire(ctx context.Context, filename string, wait bool) (*Lock, error) {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return nil, err
 	}
-	if err := os.MkdirAll(s.lockDir(), 0700); err != nil {
-		return false, err
+	if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
+		return nil, err
 	}
 	// Keep the inode stable across acquisitions. Unlinking it would let a
 	// newcomer lock a different inode while another process still has this one.
 	// Open for writing too, as required by exclusive flock over Linux NFS.
-	filename := filepath.Join(s.lockDir(), StorageKeys.Safe(name)+".flock")
 	f, err := os.OpenFile(filename, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer func() {
 		if f != nil {
@@ -58,34 +47,26 @@ func (s *FileStorage) nativeLock(ctx context.Context, name string, wait bool) (b
 	}()
 	for {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return nil, err
 		}
 		switch err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err {
 		case nil:
-			nativeLocks.Store(nativeLockKey{s, name}, f)
+			lock := &Lock{file: f}
 			f = nil
-			return true, nil
+			return lock, nil
 		case unix.EINTR:
 			continue
 		case unix.EWOULDBLOCK:
 			if !wait {
-				return false, nil
+				return nil, nil
 			}
 		default:
-			return false, fmt.Errorf("flock %s: %w", filename, err)
+			return nil, fmt.Errorf("flock %s: %w", filename, err)
 		}
 		select {
 		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-time.After(fileLockPollInterval):
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
 		}
 	}
-}
-
-func (s *FileStorage) nativeUnlock(name string) error {
-	f, ok := nativeLocks.LoadAndDelete(nativeLockKey{s, name})
-	if !ok {
-		return fmt.Errorf("native lock %q not held", name)
-	}
-	return f.(*os.File).Close()
 }

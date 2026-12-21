@@ -25,9 +25,11 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/caddyserver/certmagic/internal/atomicfile"
+	"github.com/caddyserver/certmagic/internal/filelock"
 )
 
 // FileStorage facilitates forming file paths derived from a root
@@ -76,6 +78,15 @@ type FileStorage struct {
 	// Stop all users before switching modes. Never remove native lock files
 	// while the storage is in use.
 	UseNativeLocks bool
+}
+
+// Retain the handle for each acquisition without making FileStorage
+// itself non-copyable. Only the acquiring instance can release it.
+var nativeLocks sync.Map // nativeLockKey -> *filelock.Lock
+
+type nativeLockKey struct {
+	storage *FileStorage
+	name    string
 }
 
 // Exists returns true if key exists in s.
@@ -181,7 +192,16 @@ func (s *FileStorage) Filename(key string) string {
 // if attempts is negative then it will try forever.
 func (s *FileStorage) obtainLock(ctx context.Context, name string, attempts int) (bool, error) {
 	if s.UseNativeLocks {
-		return s.nativeLock(ctx, name, attempts < 0)
+		acquire := filelock.TryAcquire
+		if attempts < 0 {
+			acquire = filelock.Acquire
+		}
+		lock, err := acquire(ctx, filepath.Join(s.lockDir(), StorageKeys.Safe(name)+".flock"))
+		if lock == nil {
+			return false, err
+		}
+		nativeLocks.Store(nativeLockKey{s, name}, lock)
+		return true, nil
 	}
 	filename := s.lockFilename(name)
 
@@ -266,7 +286,11 @@ func (s *FileStorage) TryLock(ctx context.Context, name string) (bool, error) {
 // Unlock releases the lock for name.
 func (s *FileStorage) Unlock(_ context.Context, name string) error {
 	if s.UseNativeLocks {
-		return s.nativeUnlock(name)
+		lock, ok := nativeLocks.LoadAndDelete(nativeLockKey{s, name})
+		if !ok {
+			return fmt.Errorf("native lock %q not held", name)
+		}
+		return lock.(*filelock.Lock).Release()
 	}
 	return os.Remove(s.lockFilename(name))
 }

@@ -14,16 +14,14 @@
 
 //go:build !linux && !darwin && !freebsd && !openbsd && !netbsd && !dragonfly
 
-package certmagic
+package filelock
 
 import (
 	"context"
 	"errors"
+	"fmt"
 )
 
-var errNativeLocksUnsupported = errors.New("FileStorage native locks are unsupported on this platform")
+var errNativeLocksUnsupported = fmt.Errorf("native file locks: %w", errors.ErrUnsupported)
 
-func (*FileStorage) nativeLock(context.Context, string, bool) (bool, error) {
-	return false, errNativeLocksUnsupported
-}
-func (*FileStorage) nativeUnlock(string) error { return errNativeLocksUnsupported }
+func acquire(context.Context, string, bool) (*Lock, error) { return nil, errNativeLocksUnsupported }

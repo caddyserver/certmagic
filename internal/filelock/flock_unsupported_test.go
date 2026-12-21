@@ -14,16 +14,15 @@
 
 //go:build !linux && !darwin && !freebsd && !openbsd && !netbsd && !dragonfly
 
-package certmagic
+package filelock
 
 import "testing"
 
 func TestNativeLocksUnsupported(t *testing.T) {
-	s := &FileStorage{Path: t.TempDir(), UseNativeLocks: true}
-	if err := s.Lock(t.Context(), "key"); err != errNativeLocksUnsupported {
-		t.Fatalf("Lock = %v", err)
+	if _, err := Acquire(t.Context(), "key"); err != errNativeLocksUnsupported {
+		t.Fatal(err)
 	}
-	if ok, err := s.TryLock(t.Context(), "key"); ok || err != errNativeLocksUnsupported {
-		t.Fatalf("TryLock = %v, %v", ok, err)
+	if _, err := TryAcquire(t.Context(), "key"); err != errNativeLocksUnsupported {
+		t.Fatal(err)
 	}
 }
