@@ -499,7 +499,7 @@ Again, if you're needing to do this, you've probably over-complicated your appli
 | `ocsp_next_update` | Timestamp | OCSP response’s `NextUpdate` time. |
 | `ari_retry_after` | Timestamp | When to check ACME Renewal Information (ARI) again, if specified by the CA. |
 
-For example, a certificate selection log can show `"identifier": "www.example.com"` and `"subjects": ["*.example.com"]` together. To find both individual and resource-level operations for a name, check whether `identifier` equals the name or `identifiers` contains it.
+For example, a certificate selection log can show `"identifier": "www.example.com"` and `"subjects": ["*.example.com"]` together. To find most individual and resource-level operations for a name, check whether `identifier` equals the name or `identifiers` contains it. A few messages use other fields, like `subject`, `domain` or `host`.
 
 ### Updating log queries
 
@@ -516,7 +516,8 @@ Update filters and dashboards that use the previous field names. These changes a
 | `sans`, `names` | `subjects` |
 | `cert_expiry` (ARI), `not_after` (on-demand renewal failure) | `expiration` |
 | `next_update` (OCSP) | `ocsp_next_update` |
-| `next_update` (ARI), `next_ari_update` | `ari_retry_after` |
+| `next_update` (ARI), `next_ari_update`, `next_refresh` | `ari_retry_after` |
+| `renewal_time` (ARI) | `selected_time` |
 
 Raw X.509 `not_after` fields keep their name. In ARI logs, `expiration` replaces `cert_expiry` and reports the first second after the inclusive X.509 `NotAfter` timestamp.
 

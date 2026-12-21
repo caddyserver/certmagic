@@ -562,8 +562,8 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 		cfg.certCache.cache[cert.hash] = updatedCert
 		cfg.certCache.mu.Unlock()
 		logger.Info("reloaded ARI with newer one in storage",
-			zap.Timep("next_refresh", newARI.RetryAfter),
-			zap.Time("renewal_time", newARI.SelectedTime))
+			zap.Time("selected_time", newARI.SelectedTime),
+			zap.Timep("ari_retry_after", newARI.RetryAfter))
 		return
 	}
 
