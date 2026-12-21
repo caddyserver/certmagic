@@ -87,7 +87,7 @@ func (cfg *Config) GetCertificateWithContext(ctx context.Context, clientHello *t
 		}
 		cfg.Logger.Info("served key authentication certificate",
 			zap.String("server_name", clientHello.ServerName),
-			zap.String("challenge", "tls-alpn-01"),
+			zap.String("challenge_type", "tls-alpn-01"),
 			zap.String("remote", clientHello.Conn.RemoteAddr().String()),
 			zap.Bool("distributed", distributed))
 		return challengeCert, nil

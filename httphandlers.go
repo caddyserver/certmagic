@@ -157,7 +157,7 @@ func (am *ACMEIssuer) solveHTTPChallengeBlindly(w http.ResponseWriter, r *http.R
 		r.Close = true
 		am.Logger.Info("served key authentication",
 			zap.String("identifier", hostOnly(r.Host)),
-			zap.String("challenge", "http-01"),
+			zap.String("challenge_type", "http-01"),
 			zap.String("remote", r.RemoteAddr),
 			zap.Bool("distributed", false),
 			zap.Bool("blind", true),
@@ -194,7 +194,7 @@ func solveHTTPChallenge(logger *zap.Logger, w http.ResponseWriter, r *http.Reque
 		r.Close = true
 		logger.Info("served key authentication",
 			zap.String("identifier", challenge.Identifier.Value),
-			zap.String("challenge", "http-01"),
+			zap.String("challenge_type", "http-01"),
 			zap.String("remote", r.RemoteAddr),
 			zap.Bool("distributed", distributed))
 		return true
@@ -293,7 +293,7 @@ func answerHTTPValidation(logger *zap.Logger, rw http.ResponseWriter, req *http.
 
 	logger.Info("served HTTP validation credential",
 		zap.String("validation_path", valInfo.URL),
-		zap.String("challenge", "http-01"),
+		zap.String("challenge_type", "http-01"),
 		zap.String("remote", req.RemoteAddr),
 		zap.Bool("distributed", distributed))
 
