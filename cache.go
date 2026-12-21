@@ -352,7 +352,12 @@ func (certCache *Cache) replaceCertificate(oldCert, newCert Certificate) {
 func (certCache *Cache) getAllMatchingCerts(subject string) []Certificate {
 	certCache.mu.RLock()
 	defer certCache.mu.RUnlock()
+	return certCache.unsyncedGetAllMatchingCerts(subject)
+}
 
+// unsyncedGetAllMatchingCerts is like getAllMatchingCerts, but
+// the caller must hold at least a read lock on the cache.
+func (certCache *Cache) unsyncedGetAllMatchingCerts(subject string) []Certificate {
 	allCertKeys := certCache.cacheIndex[subject]
 
 	certs := make([]Certificate, len(allCertKeys))
