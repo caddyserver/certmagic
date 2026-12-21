@@ -477,6 +477,17 @@ Most applications will not need to interact with certificate caches directly. Us
 
 Again, if you're needing to do this, you've probably over-complicated your application design.
 
+## Logging conventions
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `identifier` | String | The individual name being requested, authorized, obtained or renewed. |
+| `identifiers` | Array of strings | The names associated with a certificate, CSR or order, even when there is only one. |
+| `subjects` | Array of strings | The names covered by a certificate during a handshake. |
+| `challenge_type` | String | The validation challenge type, such as `http-01` or `tls-alpn-01`. |
+
+For example, a certificate selection log can show `"identifier": "www.example.com"` and `"subjects": ["*.example.com"]` together. To find both individual and resource-level operations for a name, check whether `identifier` equals the name or `identifiers` contains it.
+
 ## Events
 
 (Events are new and still experimental, so they may change.)
