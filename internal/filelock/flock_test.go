@@ -25,6 +25,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestNativeLocks(t *testing.T) {
@@ -127,6 +129,31 @@ func TestNativeLockProcessExit(t *testing.T) {
 		t.Fatalf("lock after process death = %v, %v", ok, err)
 	}
 	if err := ok.Release(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A child process has a copy of the descriptor until it executes
+// its program, which must not keep a released lock busy.
+func TestNativeLockReleaseInherited(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "test")
+	lock, err := TryAcquire(t.Context(), filename)
+	if lock == nil || err != nil {
+		t.Fatalf("lock = %v, %v", lock, err)
+	}
+	inherited, err := unix.Dup(int(lock.file.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(inherited) }()
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := TryAcquire(t.Context(), filename)
+	if again == nil || err != nil {
+		t.Fatalf("lock after release = %v, %v", again, err)
+	}
+	if err := again.Release(); err != nil {
 		t.Fatal(err)
 	}
 }

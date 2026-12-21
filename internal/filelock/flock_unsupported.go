@@ -20,8 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 )
 
 var errNativeLocksUnsupported = fmt.Errorf("native file locks: %w", errors.ErrUnsupported)
 
 func acquire(context.Context, string, bool) (*Lock, error) { return nil, errNativeLocksUnsupported }
+
+func unlock(*os.File) error { return errNativeLocksUnsupported }

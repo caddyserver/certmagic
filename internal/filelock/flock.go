@@ -70,3 +70,13 @@ func acquire(ctx context.Context, filename string, wait bool) (*Lock, error) {
 		}
 	}
 }
+
+// unlock releases the lock explicitly. Closing the file isn't enough if
+// a child process that is just being started has inherited the descriptor.
+func unlock(f *os.File) error {
+	for {
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_UN); err != unix.EINTR {
+			return err
+		}
+	}
+}

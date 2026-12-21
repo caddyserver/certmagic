@@ -17,6 +17,7 @@ package filelock
 
 import (
 	"context"
+	"errors"
 	"os"
 )
 
@@ -33,6 +34,8 @@ func TryAcquire(ctx context.Context, filename string) (*Lock, error) {
 	return acquire(ctx, filename, false)
 }
 
-// Release closes the descriptor. Never unlink the file while other
+// Release unlocks the file and closes the descriptor. Never unlink the file while other
 // processes may be waiting on the same inode.
-func (l *Lock) Release() error { return l.file.Close() }
+func (l *Lock) Release() error {
+	return errors.Join(unlock(l.file), l.file.Close())
+}
