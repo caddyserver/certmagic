@@ -95,7 +95,7 @@ func (iss *ACMEIssuer) newACMEClientWithAccount(ctx context.Context, useTestCA, 
 				}
 				if terms != "" {
 					if err := iss.CheckTerms(ctx, client.Directory, terms); err != nil {
-						return nil, fmt.Errorf("checking CA terms: %w", err)
+						return nil, termsError{err}
 					}
 				}
 			}
@@ -252,6 +252,12 @@ func (iss *ACMEIssuer) newACMEClient(useTestCA bool) (*acmez.Client, error) {
 
 	return client, nil
 }
+
+// termsError is returned if CheckTerms did not accept a CA's terms.
+type termsError struct{ err error }
+
+func (e termsError) Error() string { return "checking CA terms: " + e.err.Error() }
+func (e termsError) Unwrap() error { return e.err }
 
 func termsOfServiceURL(ctx context.Context, client *acmez.Client) (string, error) {
 	dir, err := client.GetDirectory(ctx)

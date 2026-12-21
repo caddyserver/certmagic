@@ -187,3 +187,76 @@ func TestACMETermsAccountReload(t *testing.T) {
 		t.Fatal("did not reload registered account")
 	}
 }
+
+// Retries go to the test CA first, but if the application only accepts
+// the terms of the production CA, they must still get to that one.
+func TestACMETermsTestCADeclined(t *testing.T) {
+	var production, staging atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := "https://" + r.Host
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Replay-Nonce", "bm9uY2U")
+		switch r.URL.Path {
+		case "/directory", "/staging":
+			prefix := base
+			if r.URL.Path == "/staging" {
+				prefix += "/staging"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"newNonce": base + "/nonce", "newAccount": prefix + "/account", "newOrder": prefix + "/order",
+				"meta": map[string]string{"termsOfService": prefix + "/terms"},
+			})
+		case "/nonce":
+		case "/account":
+			w.Header().Set("Location", base+"/account/1")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprint(w, `{"status":"valid"}`)
+		case "/order":
+			production.Add(1)
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprint(w, `{"type":"urn:ietf:params:acme:error:unauthorized","detail":"order rejected"}`)
+		default:
+			staging.Add(1)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	caURL := srv.URL + "/directory"
+	declined := errors.New("terms not accepted")
+	cfg := &Config{Storage: &FileStorage{Path: t.TempDir()}, Logger: defaultTestLogger, DisableARI: true, KeySource: DefaultKeyGenerator}
+	iss := NewACMEIssuer(cfg, ACMEIssuer{
+		CA:           caURL,
+		TestCA:       srv.URL + "/staging",
+		TrustedRoots: roots,
+		CheckTerms: func(_ context.Context, directory, _ string) error {
+			if directory != caURL {
+				return declined
+			}
+			return nil
+		},
+	})
+	key, err := cfg.KeySource.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := cfg.generateCSR(key, []string{"example.com"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempts := range 3 {
+		ctx := context.WithValue(t.Context(), AttemptsCtxKey, &attempts)
+		_, err := iss.Issue(ctx, csr)
+		if err == nil || errors.Is(err, declined) {
+			t.Errorf("attempt %d: expected error from production CA, got %v", attempts, err)
+		}
+		if n := production.Load(); n != int32(attempts+1) {
+			t.Errorf("attempt %d: got %d orders at production CA", attempts, n)
+		}
+	}
+	if staging.Load() != 0 {
+		t.Error("used test CA without accepting its terms")
+	}
+}

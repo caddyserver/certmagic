@@ -149,6 +149,10 @@ type ACMEIssuer struct {
 	// Existing accounts are unaffected. If nil, non-interactive registration
 	// assumes the terms have already been accepted.
 	//
+	// Issuance is retried after an error, unless it is an ErrNoRetry. If the
+	// terms of TestCA are not accepted, retries use CA directly. Terms may be
+	// several hours old, since directories are cached.
+	//
 	// This runs under the account registration lock and may run concurrently
 	// for different accounts. Use GetDirectory to present the terms beforehand
 	// and check stored consent here.
@@ -406,6 +410,14 @@ func (am *ACMEIssuer) Issue(ctx context.Context, csr *x509.CertificateRequest) (
 	isRetry := attempts > 0
 
 	cert, usedTestCA, err := am.doIssue(ctx, csr, attempts)
+	if isRetry && am.TestCA != "" && am.CA != am.TestCA && errors.As(err, new(termsError)) {
+		// The application doesn't accept the terms of the test CA, which is
+		// optional; don't let that prevent retries with the production CA.
+		am.Logger.Warn("terms of test CA not accepted; retrying with production CA instead",
+			zap.String("test_ca", am.TestCA),
+			zap.Error(err))
+		cert, usedTestCA, err = am.doIssue(ctx, csr, 0)
+	}
 	if err != nil {
 		return nil, err
 	}
