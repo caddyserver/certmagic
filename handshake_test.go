@@ -417,14 +417,14 @@ func TestHandshakeCertificateTimeouts(t *testing.T) {
 
 		// Simulate in-flight operations that never finish.
 		certLoadWaitChansMu.Lock()
-		certLoadWaitChans[name] = &certLoadWaiter{done: make(chan struct{})}
+		certLoadWaitChans[certLoadKey{name: name}] = &certLoadWaiter{done: make(chan struct{})}
 		certLoadWaitChansMu.Unlock()
 		obtainCertWaitChansMu.Lock()
 		obtainCertWaitChans[name] = make(chan struct{})
 		obtainCertWaitChansMu.Unlock()
 		defer func() {
 			certLoadWaitChansMu.Lock()
-			delete(certLoadWaitChans, name)
+			delete(certLoadWaitChans, certLoadKey{name: name})
 			certLoadWaitChansMu.Unlock()
 			obtainCertWaitChansMu.Lock()
 			delete(obtainCertWaitChans, name)

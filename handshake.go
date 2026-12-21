@@ -430,6 +430,11 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 			zap.Error(err))
 		if cfg.OnDemand != nil {
 			// By this point, we need to ask the CA for a certificate
+			if cfg.OnDemand.LoadBeforeDecision {
+				if err := cfg.checkOnDemandPermission(ctx, name, false); err != nil {
+					return Certificate{}, fmt.Errorf("certificate is not allowed for server name %s: %w", name, err)
+				}
+			}
 			return cfg.obtainOnDemandCertificate(ctx, hello)
 		}
 	}
@@ -514,9 +519,26 @@ func (cfg *Config) loadCertFromStorage(ctx context.Context, logger *zap.Logger, 
 		zap.Bool("managed", loadedCert.managed),
 		zap.Time("expiration", expiresAt(loadedCert.Leaf)),
 		zap.String("hash", loadedCert.hash))
+	loadBeforeDecision := cfg.OnDemand != nil && cfg.OnDemand.LoadBeforeDecision
+	if loadBeforeDecision && certShouldBeForceRenewed(loadedCert) {
+		// Maintenance would serve it while asking permission to replace it in
+		// the background. If denied, that would repeat with every handshake.
+		if err := cfg.checkOnDemandPermission(ctx, name, false); err != nil {
+			cfg.certCache.mu.Lock()
+			cfg.certCache.removeCertificate(loadedCert)
+			cfg.certCache.mu.Unlock()
+			return loadedCert, fmt.Errorf("replacing revoked certificate for %s: %w", name, err)
+		}
+	}
 	maintained, err := cfg.handshakeMaintenance(ctx, hello, loadedCert)
 	if err != nil {
-		if cfg.OnDemand != nil && cfg.OnDemand.LoadBeforeDecision {
+		if loadBeforeDecision {
+			if !loadedCert.Expired() && !certShouldBeForceRenewed(loadedCert) {
+				logger.Error("maintaining newly-loaded certificate; serving it anyway",
+					zap.String("server_name", name),
+					zap.Error(err))
+				return loadedCert, nil
+			}
 			// Return the original certificate with the error to distinguish
 			// a denied renewal from a storage miss.
 			return loadedCert, err
@@ -602,14 +624,6 @@ func (cfg *Config) obtainOnDemandCertificate(ctx context.Context, hello *tls.Cli
 		return Certificate{}, err
 	}
 
-	// Check here so this also covers a cached certificate whose assets
-	// disappeared from storage before renewal.
-	if cfg.OnDemand != nil && cfg.OnDemand.LoadBeforeDecision {
-		if err := cfg.checkOnDemandPermission(ctx, name, false); err != nil {
-			return Certificate{}, fmt.Errorf("certificate is not allowed for server name %s: %w", name, err)
-		}
-	}
-
 	// We must protect this process from happening concurrently, so synchronize.
 	obtainCertWaitChansMu.Lock()
 	wait, ok := obtainCertWaitChans[name]
@@ -692,7 +706,15 @@ func (cfg *Config) handshakeMaintenance(ctx context.Context, hello *tls.ClientHe
 			// This can happen if the certificate was cleaned up by the storage cleaner, but still
 			// remains in the in-memory cache.
 			if !cfg.storageHasCertResourcesAnyIssuer(ctx, cert.Names[0]) {
+				// Having a certificate in memory doesn't mean another one is allowed.
 				logger.Debug("certificate not found on disk; obtaining new certificate")
+				name, err := cfg.getNameFromClientHello(hello)
+				if err != nil {
+					return Certificate{}, err
+				}
+				if err := cfg.checkOnDemandPermission(ctx, name, false); err != nil {
+					return Certificate{}, fmt.Errorf("certificate is not allowed for server name %s: %w", name, err)
+				}
 				return cfg.obtainOnDemandCertificate(ctx, hello)
 			}
 			// Otherwise, renew the certificate.
@@ -863,10 +885,13 @@ func (cfg *Config) renewDynamicCertificate(ctx context.Context, hello *tls.Clien
 		// Make sure a certificate for this name should be renewed on-demand
 		err := cfg.checkOnDemandPermission(ctx, name, false)
 		if err != nil {
-			// if not, remove from cache (it will be deleted from storage later)
-			cfg.certCache.mu.Lock()
-			cfg.certCache.removeCertificate(currentCert)
-			cfg.certCache.mu.Unlock()
+			// if not, remove from cache (it will be deleted from storage later),
+			// unless the next handshake would only load it from storage again
+			if !cfg.OnDemand.LoadBeforeDecision || timeLeft <= 0 || revoked {
+				cfg.certCache.mu.Lock()
+				cfg.certCache.removeCertificate(currentCert)
+				cfg.certCache.mu.Unlock()
+			}
 			unblockWaiters()
 
 			if logger != nil {

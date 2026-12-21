@@ -16,11 +16,17 @@ package certmagic
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/crypto/ocsp"
 )
 
 func TestOnDemandLoadBeforeDecision(t *testing.T) {
@@ -95,9 +101,99 @@ func TestOnDemandLoadBeforeDecisionMissingAssets(t *testing.T) {
 		t.Fatal(err)
 	}
 	denied := errors.New("denied")
-	cfg.OnDemand = &OnDemandConfig{LoadBeforeDecision: true, DecisionFunc: func(context.Context, string) error { return denied }}
-	if _, err := cfg.handshakeMaintenance(t.Context(), &tls.ClientHelloInfo{ServerName: name}, cert); !errors.Is(err, denied) {
-		t.Fatalf("expected refusal to replace missing assets, got %v", err)
+	for _, loadBeforeDecision := range []bool{false, true} {
+		cfg.OnDemand = &OnDemandConfig{LoadBeforeDecision: loadBeforeDecision, DecisionFunc: func(context.Context, string) error { return denied }}
+		if _, err := cfg.handshakeMaintenance(t.Context(), &tls.ClientHelloInfo{ServerName: name, Conn: testConn{}}, cert); !errors.Is(err, denied) {
+			t.Fatalf("LoadBeforeDecision=%v: expected refusal to replace missing assets, got %v", loadBeforeDecision, err)
+		}
+	}
+}
+
+// If renewal is denied, a usable certificate should stay in the cache instead
+// of being loaded again with every handshake, but a revoked one must not be served.
+func TestOnDemandLoadBeforeDecisionRenewalDenied(t *testing.T) {
+	const name = "due.example.com"
+	denied := errors.New("denied")
+	hello := &tls.ClientHelloInfo{ServerName: name, Conn: testConn{}}
+
+	t.Run("due for renewal", func(t *testing.T) {
+		cfg, issuer, storage, _ := testLocalCacheConfig(t)
+		synctest.Test(t, func(t *testing.T) {
+			// let FileStorage lock refreshers exit before leaving virtual time
+			defer time.Sleep(2 * lockFreshnessInterval)
+			cfg.DisableARI = true
+			saveTestCertResource(t, cfg, issuer, name, time.Now().Add(-80*24*time.Hour))
+			calls := 0
+			cfg.OnDemand = &OnDemandConfig{LoadBeforeDecision: true, DecisionFunc: func(context.Context, string) error {
+				calls++
+				return denied
+			}}
+			for i := range 3 {
+				storage.calls = nil
+				cert, err := cfg.getCertDuringHandshake(t.Context(), hello, true)
+				if err != nil || cert.Empty() {
+					t.Fatalf("handshake %d: expected stored certificate, got %v", i, err)
+				}
+				synctest.Wait()
+				if calls != i+1 {
+					t.Errorf("handshake %d: permission was asked %d times", i, calls)
+				}
+				if loaded := readAssetsOf(storage, issuer, name); loaded != (i == 0) {
+					t.Errorf("handshake %d: loaded from storage = %v", i, loaded)
+				}
+			}
+		})
+	})
+
+	t.Run("revoked", func(t *testing.T) {
+		cfg, issuer, _, _ := testLocalCacheConfig(t)
+		cfg.DisableARI = true
+		cfg.OnDemand = &OnDemandConfig{LoadBeforeDecision: true, DecisionFunc: func(context.Context, string) error { return denied }}
+		saveRevokedCertResource(t, cfg, issuer, name)
+		for i := range 2 {
+			cert, err := cfg.getCertDuringHandshake(t.Context(), hello, true)
+			if !errors.Is(err, denied) || !cert.Empty() {
+				t.Fatalf("handshake %d: expected revoked certificate to be refused, got %v", i, err)
+			}
+			if n := len(cfg.certCache.AllMatchingCertificates(name)); n != 0 {
+				t.Fatalf("handshake %d: %d revoked certificates left in the cache", i, n)
+			}
+		}
+	})
+}
+
+// saveRevokedCertResource stores a certificate
+// whose OCSP responder reports it as revoked.
+func saveRevokedCertResource(t *testing.T, cfg *Config, issuer Issuer, name string) {
+	t.Helper()
+	now := time.Now()
+	ca, caKey, caPEM := mustIssueTestCertificate(t, &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}, nil, nil)
+	var response []byte
+	responder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(response) }))
+	t.Cleanup(responder.Close)
+	leaf, key, leafPEM := mustIssueTestCertificate(t, &x509.Certificate{
+		SerialNumber: big.NewInt(2), DNSNames: []string{name},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour), OCSPServer: []string{responder.URL},
+	}, ca, caKey)
+	var err error
+	response, err = ocsp.CreateResponse(ca, ca, ocsp.Response{
+		Status: ocsp.Revoked, SerialNumber: leaf.SerialNumber,
+		ThisUpdate: now.Add(-time.Minute), NextUpdate: now.Add(time.Hour), RevokedAt: now.Add(-time.Minute),
+	}, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM, err := PEMEncodePrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.saveCertResource(t.Context(), issuer, CertificateResource{
+		SANs: []string{name}, CertificatePEM: append(leafPEM, caPEM...), PrivateKeyPEM: keyPEM,
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
