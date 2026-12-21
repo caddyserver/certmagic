@@ -484,6 +484,67 @@ func (cfg *Config) loadStoredACMECertificateMetadata(ctx context.Context, cert C
 	return acmeCert, nil
 }
 
+// storeARI saves the result of an ARI request only if the leaf fetched
+// before contacting the CA is still current. Never hold the folder lock
+// across the network request.
+func (cfg *Config) storeARI(ctx context.Context, cert Certificate, ari acme.RenewalInfo) (bool, error) {
+	folder := StorageKeys.CertsSitePrefix(cert.issuerKey, cert.Names[0])
+	var stored bool
+	err := withStorageFolderLock(ctx, cfg.Storage, cfg.Logger, folder, func() error {
+		var res CertificateResource
+		var err error
+		_, whole := cfg.Storage.(CertificateStorage)
+		if whole {
+			res, err = loadResource(ctx, cfg.Storage, folder)
+			res.issuerKey = cert.issuerKey
+		} else {
+			// Keep private keys out of metadata-only operations on ordinary storage.
+			res.CertificatePEM, err = cfg.Storage.Load(ctx, StorageKeys.SiteCert(cert.issuerKey, cert.Names[0]))
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !sameLeaf(res.CertificatePEM, cert) {
+			return nil
+		}
+		var data acme.Certificate
+		if whole {
+			data, err = res.getACMEData()
+		} else {
+			data, err = cfg.loadStoredACMECertificateMetadata(ctx, cert)
+			res.SANs = cert.Names
+		}
+		if err != nil {
+			return err
+		}
+		data.RenewalInfo = &ari
+		res.IssuerData, err = json.Marshal(data)
+		if err != nil {
+			return err
+		}
+		if whole {
+			err = cfg.storeLockedResource(ctx, folder, res)
+		} else {
+			meta, marshalErr := json.MarshalIndent(res, "", "\t")
+			if marshalErr != nil {
+				return marshalErr
+			}
+			err = cfg.Storage.Store(ctx, StorageKeys.SiteMeta(cert.issuerKey, cert.Names[0]), meta)
+		}
+		stored = err == nil
+		return err
+	})
+	return stored, err
+}
+
+func sameLeaf(chain []byte, cert Certificate) bool {
+	leaf, _ := pem.Decode(chain)
+	return leaf != nil && cert.Leaf != nil && bytes.Equal(leaf.Bytes, cert.Leaf.Raw)
+}
+
 // updateARI updates the cert's ACME renewal info, first by checking storage for a newer
 // one, or getting it from the CA if needed. The updated info is stored in storage and
 // updated in the cache. The certificate with the updated ARI is returned. If true is
@@ -619,30 +680,12 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 			cfg.certCache.cache[cert.hash] = updatedCert
 			cfg.certCache.mu.Unlock()
 
-			// update the ARI value in storage
-			var certData acme.Certificate
-			certData, err = cfg.loadStoredACMECertificateMetadata(ctx, cert)
-			if err != nil {
-				err = fmt.Errorf("got new ARI from %s, but failed loading stored certificate metadata: %v", iss.IssuerKey(), err)
+			stored, storeErr := cfg.storeARI(ctx, cert, newARI)
+			if storeErr != nil {
+				err = fmt.Errorf("storing updated ARI from %s: %w", iss.IssuerKey(), storeErr)
 				return
 			}
-			certData.RenewalInfo = &newARI
-			var certDataBytes, certResBytes []byte
-			certDataBytes, err = json.Marshal(certData)
-			if err != nil {
-				err = fmt.Errorf("got new ARI from %s, but failed marshaling certificate ACME metadata: %v", iss.IssuerKey(), err)
-				return
-			}
-			certResBytes, err = json.MarshalIndent(CertificateResource{
-				SANs:       cert.Names,
-				IssuerData: certDataBytes,
-			}, "", "\t")
-			if err != nil {
-				err = fmt.Errorf("got new ARI from %s, but could not re-encode certificate metadata: %v", iss.IssuerKey(), err)
-				return
-			}
-			if err = cfg.Storage.Store(ctx, StorageKeys.SiteMeta(cert.issuerKey, cert.Names[0]), certResBytes); err != nil {
-				err = fmt.Errorf("got new ARI from %s, but could not store it with certificate metadata: %v", iss.IssuerKey(), err)
+			if !stored {
 				return
 			}
 
@@ -904,7 +947,12 @@ func deleteEmptySiteFolder(ctx context.Context, storage Storage, logger *zap.Log
 // observed by the scan. The folder lock prevents deleting one that is being saved.
 // A renewal that finds the assets missing obtains a new certificate instead.
 func cleanupExpiredCertAsset(ctx context.Context, storage Storage, logger *zap.Logger, assetKey string, cert *x509.Certificate, observed []byte) error {
-	return withStorageFolderLock(ctx, storage, logger, path.Dir(assetKey), func() error {
+	folder := path.Dir(assetKey)
+	cs, whole := storage.(CertificateStorage)
+	if crt, _, _ := StorageKeys.CertificateResourceKeys(folder); whole && assetKey != crt {
+		return nil // not part of the resource
+	}
+	return withStorageFolderLock(ctx, storage, logger, folder, func() error {
 		// A save could have completed since the scan. A different certificate
 		// must be evaluated on its own merits during a subsequent scan.
 		current, err := storage.Load(ctx, assetKey)
@@ -920,6 +968,12 @@ func cleanupExpiredCertAsset(ctx context.Context, storage Storage, logger *zap.L
 
 		logger.Info("certificate expired beyond grace period; cleaning up",
 			zap.String("asset_key", assetKey), zap.Duration("expired_for", time.Since(expiresAt(cert))))
+		if whole {
+			if err := cs.DeleteCertificateResource(ctx, folder); err != nil {
+				logger.Error("deleting expired certificate", zap.String("asset_key", assetKey), zap.Error(err))
+			}
+			return nil
+		}
 		base := strings.TrimSuffix(assetKey, ".crt")
 		// Remove the certificate last so a later scan can retry partial cleanup.
 		for _, key := range []string{base + ".json", base + ".key", assetKey} {
@@ -994,33 +1048,56 @@ func (cfg *Config) forceRenew(ctx context.Context, logger *zap.Logger, cert Cert
 // moveCompromisedPrivateKey moves the private key for cert to a ".compromised" file
 // by copying the data to the new file, then deleting the old one.
 func (cfg *Config) moveCompromisedPrivateKey(ctx context.Context, cert Certificate, logger *zap.Logger) error {
-	privKeyStorageKey := StorageKeys.SitePrivateKey(cert.issuerKey, cert.Names[0])
+	folder := StorageKeys.CertsSitePrefix(cert.issuerKey, cert.Names[0])
+	_, priv, _ := StorageKeys.CertificateResourceKeys(folder)
+	compromisedPrivKeyStorageKey := priv + ".compromised"
+	return withStorageFolderLock(ctx, cfg.Storage, logger, folder, func() error {
+		// A peer may have rotated the key while we checked revocation.
+		// A newer leaf can still use the compromised key when reuse is enabled.
+		var key []byte
+		var err error
+		cs, whole := cfg.Storage.(CertificateStorage)
+		if whole {
+			var res CertificateResource
+			res, err = cs.LoadCertificateResource(ctx, folder)
+			key = res.PrivateKeyPEM
+		} else {
+			key, err = cfg.Storage.Load(ctx, priv)
+		}
+		if err != nil {
+			return err
+		}
+		privKey, err := PEMDecodePrivateKey(key)
+		if err != nil {
+			return err
+		}
+		pub, err := x509.MarshalPKIXPublicKey(privKey.Public())
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(pub, cert.Leaf.RawSubjectPublicKeyInfo) {
+			return nil
+		}
 
-	privKeyPEM, err := cfg.Storage.Load(ctx, privKeyStorageKey)
-	if err != nil {
-		return err
-	}
-
-	compromisedPrivKeyStorageKey := privKeyStorageKey + ".compromised"
-	err = cfg.Storage.Store(ctx, compromisedPrivKeyStorageKey, privKeyPEM)
-	if err != nil {
-		// better safe than sorry: as a last resort, try deleting the key so it won't be reused
-		cfg.groundTruthStorage().Delete(ctx, privKeyStorageKey)
-		return err
-	}
-
-	// delete through the cert storage so the local cache lets go of it too
-	err = cfg.groundTruthStorage().Delete(ctx, privKeyStorageKey)
-	if err != nil {
-		return err
-	}
-
-	logger.Info("removed certificate's compromised private key from use",
-		zap.String("storage_path", compromisedPrivKeyStorageKey),
-		zap.Strings("identifiers", cert.Names),
-		zap.String("issuer_key", cert.issuerKey))
-
-	return nil
+		// Even if archival fails, do not leave the key available for reuse.
+		archiveErr := cfg.Storage.Store(ctx, compromisedPrivKeyStorageKey, key)
+		if cfg.LocalCache != nil {
+			defer evictResource(ctx, cfg.LocalCache, cfg.Logger, folder)
+		}
+		if whole {
+			err = deleteResource(ctx, cfg.Storage, folder)
+		} else {
+			err = cfg.Storage.Delete(ctx, priv)
+		}
+		if err = errors.Join(archiveErr, err); err != nil {
+			return err
+		}
+		logger.Info("removed certificate's compromised private key from use",
+			zap.String("storage_path", compromisedPrivKeyStorageKey),
+			zap.Strings("identifiers", cert.Names),
+			zap.String("issuer_key", cert.issuerKey))
+		return nil
+	})
 }
 
 // certShouldBeForceRenewed returns true if cert should be forcefully renewed

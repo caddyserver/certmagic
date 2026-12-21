@@ -574,6 +574,16 @@ func TestFileStorage(t *testing.T) {
 }
 ```
 
+### Atomic certificate storage
+
+Backends that can publish a complete certificate in one operation can implement the optional `CertificateStorage` interface. For example, a Kubernetes backend can write the chain, private key and metadata together in a single TLS Secret update. Watchers then receive a matching certificate and key on each renewal.
+
+Treat the resource key as opaque. `StorageKeys.CertificateResourceKeys(key)` gives the logical certificate, private key and metadata keys that the ordinary storage API must still expose for cleanup, key reuse and storage transfers. These can be virtual views of one record. Keep the full PEM chain and private key alongside the JSON metadata. Marshaling `CertificateResource` alone omits both PEM fields.
+
+CertMagic uses the resource methods for complete saves, loads and deletions. Errors propagate without a second attempt through individual keys. Existing backends, including FileStorage, keep their current layout. Atomic replacement still needs locking to coordinate writers, and cannot prevent a former lock holder from overwriting a newer version after losing its lease.
+
+Backend authors can use `storagetest.TestCertificateStorage` with an isolated backend and two test certificates for the same names to check replacement, deletion and the logical asset views.
+
 If you write a Storage implementation, please add it to the [project wiki](https://github.com/caddyserver/certmagic/wiki/Storage-Implementations) so people can find it!
 
 
