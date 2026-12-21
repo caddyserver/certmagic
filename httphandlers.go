@@ -126,7 +126,7 @@ func (am *ACMEIssuer) distributedHTTPChallengeSolver(w http.ResponseWriter, r *h
 		log("looking up info for HTTP challenge",
 			zap.String("uri", r.RequestURI),
 			zap.String("identifier", host),
-			zap.String("remote_addr", r.RemoteAddr),
+			zap.String("remote", r.RemoteAddr),
 			zap.String("user_agent", r.Header.Get("User-Agent")),
 			zap.Error(err))
 		return false
@@ -263,7 +263,7 @@ func (iss *ZeroSSLIssuer) distributedHTTPValidationAnswer(w http.ResponseWriter,
 	if err != nil {
 		logger.Warn("looking up info for HTTP validation",
 			zap.String("host", host),
-			zap.String("remote_addr", r.RemoteAddr),
+			zap.String("remote", r.RemoteAddr),
 			zap.String("user_agent", r.Header.Get("User-Agent")),
 			zap.Error(err))
 		return false

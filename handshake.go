@@ -80,7 +80,7 @@ func (cfg *Config) GetCertificateWithContext(ctx context.Context, clientHello *t
 		challengeCert, distributed, err := cfg.getTLSALPNChallengeCert(clientHello)
 		if err != nil {
 			cfg.Logger.Error("tls-alpn challenge",
-				zap.String("remote_addr", clientHello.Conn.RemoteAddr().String()),
+				zap.String("remote", clientHello.Conn.RemoteAddr().String()),
 				zap.String("server_name", clientHello.ServerName),
 				zap.Error(err))
 			return nil, err
@@ -465,7 +465,7 @@ func (cfg *Config) optionalMaintenance(ctx context.Context, log *zap.Logger, cer
 
 	log.Error("renewing certificate on-demand failed",
 		zap.Strings("subjects", cert.Names),
-		zap.Time("not_after", expiresAt(cert.Leaf)),
+		zap.Time("expiration", expiresAt(cert.Leaf)),
 		zap.Error(err))
 
 	if cert.Expired() {
@@ -612,7 +612,7 @@ func (cfg *Config) handshakeMaintenance(ctx context.Context, hello *tls.ClientHe
 		logger.Debug("OCSP response needs refreshing",
 			zap.Int("ocsp_status", cert.ocsp.Status),
 			zap.Time("this_update", cert.ocsp.ThisUpdate),
-			zap.Time("next_update", cert.ocsp.NextUpdate))
+			zap.Time("ocsp_next_update", cert.ocsp.NextUpdate))
 
 		err := stapleOCSP(ctx, cfg.OCSP, cfg.cachedStorage(), &cert, nil)
 		if err != nil {
@@ -627,7 +627,7 @@ func (cfg *Config) handshakeMaintenance(ctx context.Context, hello *tls.ClientHe
 			logger.Debug("successfully stapled new OCSP response",
 				zap.Int("ocsp_status", cert.ocsp.Status),
 				zap.Time("this_update", cert.ocsp.ThisUpdate),
-				zap.Time("next_update", cert.ocsp.NextUpdate))
+				zap.Time("ocsp_next_update", cert.ocsp.NextUpdate))
 		}
 
 		// our copy of cert has the new OCSP staple, so replace it in the cache
@@ -672,7 +672,7 @@ func (cfg *Config) handshakeMaintenance(ctx context.Context, hello *tls.ClientHe
 			zap.Int("ocsp_status", cert.ocsp.Status),
 			zap.Time("revoked_at", cert.ocsp.RevokedAt),
 			zap.Time("this_update", cert.ocsp.ThisUpdate),
-			zap.Time("next_update", cert.ocsp.NextUpdate))
+			zap.Time("ocsp_next_update", cert.ocsp.NextUpdate))
 		return cfg.renewDynamicCertificate(ctx, hello, cert)
 	}
 
@@ -834,7 +834,7 @@ func (cfg *Config) getCertFromAnyCertManager(ctx context.Context, hello *tls.Cli
 		upstreamCert, err = certManager.GetCertificate(ctx, hello)
 		if err != nil {
 			logger.Error("external certificate manager",
-				zap.String("sni", hello.ServerName),
+				zap.String("server_name", hello.ServerName),
 				zap.String("cert_manager", fmt.Sprintf("%T", certManager)),
 				zap.Int("cert_manager_idx", i),
 				zap.Error(err))
@@ -848,7 +848,7 @@ func (cfg *Config) getCertFromAnyCertManager(ctx context.Context, hello *tls.Cli
 		return Certificate{}, fmt.Errorf("external certificate manager indicated that it is unable to yield certificate: %v", err)
 	}
 	if upstreamCert == nil {
-		logger.Debug("all external certificate managers yielded no certificates and no errors", zap.String("sni", hello.ServerName))
+		logger.Debug("all external certificate managers yielded no certificates and no errors", zap.String("server_name", hello.ServerName))
 		return Certificate{}, nil
 	}
 
@@ -858,8 +858,8 @@ func (cfg *Config) getCertFromAnyCertManager(ctx context.Context, hello *tls.Cli
 	}
 
 	logger.Debug("using externally-managed certificate",
-		zap.String("sni", hello.ServerName),
-		zap.Strings("names", cert.Names),
+		zap.String("server_name", hello.ServerName),
+		zap.Strings("subjects", cert.Names),
 		zap.Time("expiration", expiresAt(cert.Leaf)))
 
 	return cert, nil
