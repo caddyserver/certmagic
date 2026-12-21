@@ -77,6 +77,15 @@ func TestStorage(t *testing.T, newStorage func(t *testing.T) certmagic.Storage) 
 				t.Errorf("Stat(%q) = %+v, want Key %q and IsTerminal %t", key, info, key, terminal)
 			}
 		}
+		if keys, err := s.List(ctx, "", true); err != nil {
+			t.Errorf("List of the storage root: %v", err)
+		} else {
+			for _, key := range []string{"dir/k1", "dir/k/2", "directory/other"} {
+				if !slices.Contains(keys, key) {
+					t.Errorf("List of the storage root = %q, missing %q", keys, key)
+				}
+			}
+		}
 		for _, recursive := range []bool{false, true} {
 			keys, err := s.List(ctx, "dir", recursive)
 			if err != nil {
@@ -107,21 +116,34 @@ func TestStorage(t *testing.T, newStorage func(t *testing.T) certmagic.Storage) 
 		ctx := t.Context()
 		a := bytes.Repeat([]byte("a"), 4096)
 		b := bytes.Repeat([]byte("b"), 8192)
-		done := make(chan error, 1)
-		go func() { done <- s.Store(ctx, "key", a) }()
-		err := s.Store(ctx, "key", b)
-		if other := <-done; other != nil {
-			t.Errorf("first Store: %v", other)
-		}
-		if err != nil {
-			t.Fatalf("second Store: %v", err)
-		}
-		got, err := s.Load(ctx, "key")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(got, a) && !bytes.Equal(got, b) {
-			t.Errorf("concurrent writes left a value of %d bytes matching neither input", len(got))
+		store(t, s, "key", a)
+		// Torn values are only visible for an instant, so try repeatedly,
+		// and read while the writes are ongoing as well as after them.
+		for range 50 {
+			done := make(chan error, 2)
+			for _, value := range [][]byte{a, b} {
+				go func() { done <- s.Store(ctx, "key", value) }()
+			}
+			for pending := 2; pending >= 0; {
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatalf("Store: %v", err)
+					}
+					pending--
+				default:
+					if pending == 0 {
+						pending-- // one last read after both writes
+					}
+				}
+				got, err := s.Load(ctx, "key")
+				if err != nil {
+					t.Fatalf("Load during concurrent writes: %v", err)
+				}
+				if !bytes.Equal(got, a) && !bytes.Equal(got, b) {
+					t.Fatalf("concurrent writes exposed a value of %d bytes matching neither input", len(got))
+				}
+			}
 		}
 	})
 
@@ -133,32 +155,40 @@ func TestStorage(t *testing.T, newStorage func(t *testing.T) certmagic.Storage) 
 		if err := s.Lock(ctx, name); err != nil {
 			t.Fatal(err)
 		}
-		// A waiter must honor cancellation while the first lock is held.
-		wait, stop := context.WithTimeout(ctx, 100*time.Millisecond)
-		defer stop()
-		done := make(chan error, 1)
-		go func() {
-			err := s.Lock(wait, name)
-			if err == nil {
-				// Even a broken implementation may acquire the lock after
-				// the test times out and releases the original lock.
-				_ = s.Unlock(context.Background(), name)
+		// Waiters must honor cancellation while the lock is held. A canceled
+		// waiter must not release the lock either, so the second one has to
+		// wait too.
+		for range 2 {
+			wait, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+			done := lockAsync(wait, s, name)
+			select {
+			case err := <-done:
+				if err == nil || wait.Err() == nil {
+					t.Errorf("contended Lock returned %v, expected it to wait for cancellation", err)
+				}
+			case <-ctx.Done():
+				t.Error("contended Lock ignored cancellation")
 			}
-			done <- err
-		}()
+			stop()
+		}
+		// A waiter must get the lock once it is released.
+		done := lockAsync(ctx, s, name)
 		select {
 		case err := <-done:
-			if err == nil || wait.Err() == nil {
-				t.Errorf("contended Lock returned %v, expected it to wait for cancellation", err)
-			}
-		case <-ctx.Done():
-			t.Error("contended Lock ignored cancellation")
+			t.Errorf("Lock returned %v while the lock was held", err)
+			done = nil
+		case <-time.After(100 * time.Millisecond):
 		}
 		if err := s.Unlock(t.Context(), name); err != nil {
 			t.Fatal(err)
 		}
 		if ctx.Err() != nil {
 			return
+		}
+		if done != nil {
+			if err := <-done; err != nil {
+				t.Fatalf("waiting for released lock: %v", err)
+			}
 		}
 		if err := s.Lock(ctx, name); err != nil {
 			t.Fatalf("reacquiring released lock: %v", err)
@@ -167,6 +197,20 @@ func TestStorage(t *testing.T, newStorage func(t *testing.T) certmagic.Storage) 
 			t.Fatal(err)
 		}
 	})
+}
+
+// lockAsync acquires the lock and releases it again right away.
+// Even a broken implementation that acquires it late won't hold it.
+func lockAsync(ctx context.Context, s certmagic.Storage, name string) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		err := s.Lock(ctx, name)
+		if err == nil {
+			err = s.Unlock(context.WithoutCancel(ctx), name)
+		}
+		done <- err
+	}()
+	return done
 }
 
 func store(t *testing.T, s certmagic.Storage, key string, value []byte) {
