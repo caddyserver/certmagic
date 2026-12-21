@@ -300,6 +300,11 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 
 	// First check our in-memory cache to see if we've already loaded it
 	cert, matched, defaulted := cfg.getCertificateFromCache(hello)
+	if !matched && cfg.OnDemand == nil {
+		// It might be loading from storage at this moment, like when the server just started.
+		// (With on-demand TLS we don't have to wait, because we can load it ourselves below.)
+		cert, matched, defaulted = cfg.waitForManagedLoad(ctx, hello)
+	}
 	if matched {
 		logger.Debug("matched certificate in cache",
 			zap.Strings("subjects", cert.Names),
@@ -443,6 +448,37 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 		zap.Bool("on_demand", cfg.OnDemand != nil))
 
 	return Certificate{}, fmt.Errorf("%w for '%s'", ErrCertNotAvailable, name)
+}
+
+// waitForManagedLoad checks the cache for a certificate for hello, but if there is no
+// match while ManageAsync is still loading a certificate for its name (or the wildcard
+// covering it), it waits for that before giving up. It returns the same values as
+// getCertificateFromCache.
+func (cfg *Config) waitForManagedLoad(ctx context.Context, hello *tls.ClientHelloInfo) (cert Certificate, matched, defaulted bool) {
+	name, err := cfg.getNameFromClientHello(hello)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, managedLoadWaitTimeout)
+	defer cancel()
+	for {
+		// get the channels before checking the cache, otherwise
+		// we could miss a load that finishes in between
+		exact, wildcard := cfg.certCache.managedLoadChans(name)
+		cert, matched, defaulted = cfg.getCertificateFromCache(hello)
+		if matched || (exact == nil && wildcard == nil) {
+			return
+		}
+		if defaulted && hello.ServerName == "" {
+			return // client didn't ask for a certain name, so there's nothing better to wait for
+		}
+		select {
+		case <-exact:
+		case <-wildcard:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // loadCertFromStorage loads the certificate for name from storage and maintains it
@@ -1011,6 +1047,59 @@ var (
 	certLoadWaitChans   = make(map[string]*certLoadWaiter)
 	certLoadWaitChansMu sync.Mutex
 )
+
+// managedLoadWaitTimeout is how long a handshake waits
+// for ManageAsync to finish loading its certificate.
+const managedLoadWaitTimeout = 30 * time.Second
+
+// managedLoad is the state of a name's certificate being loaded by
+// ManageAsync, possibly by more than one call at the same time.
+type managedLoad struct {
+	count int           // how many loads are ongoing
+	done  chan struct{} // closed when any one of them finishes, successful or not
+}
+
+// beginManagedLoad registers that a certificate for name is being loaded.
+// The returned function must be called once when loading has finished.
+func (certCache *Cache) beginManagedLoad(name string) (end func()) {
+	certCache.managedLoadsMu.Lock()
+	defer certCache.managedLoadsMu.Unlock()
+	load := certCache.managedLoads[name]
+	if load == nil {
+		load = &managedLoad{done: make(chan struct{})}
+		if certCache.managedLoads == nil {
+			certCache.managedLoads = make(map[string]*managedLoad)
+		}
+		certCache.managedLoads[name] = load
+	}
+	load.count++
+	return func() {
+		certCache.managedLoadsMu.Lock()
+		defer certCache.managedLoadsMu.Unlock()
+		close(load.done)
+		load.done = make(chan struct{})
+		load.count--
+		if load.count == 0 {
+			delete(certCache.managedLoads, name)
+		}
+	}
+}
+
+// managedLoadChans returns channels that are closed when a load finishes for
+// name and for the wildcard covering it. A channel is nil if there is no load.
+func (certCache *Cache) managedLoadChans(name string) (exact, wildcard <-chan struct{}) {
+	certCache.managedLoadsMu.Lock()
+	defer certCache.managedLoadsMu.Unlock()
+	if load := certCache.managedLoads[name]; load != nil {
+		exact = load.done
+	}
+	if _, parent, ok := strings.Cut(name, "."); ok {
+		if load := certCache.managedLoads["*."+parent]; load != nil {
+			wildcard = load.done
+		}
+	}
+	return
+}
 
 type serializableClientHello struct {
 	CipherSuites      []uint16

@@ -464,7 +464,9 @@ func (cfg *Config) manageAll(ctx context.Context, domainNames []string, async bo
 		if async {
 			// don't block loading, since stapling OCSP uses the network and could block all other certs
 			// from being managed... (kind of tricky to make it truly async any lower-level than this)
+			endLoad := cfg.certCache.beginManagedLoad(domainName) // before returning, so handshakes know to wait
 			go func(subject string) {
+				defer endLoad()
 				err := cfg.manageOne(ctx, subject, async)
 				if err != nil {
 					cfg.Logger.Error("initiating certificate management",

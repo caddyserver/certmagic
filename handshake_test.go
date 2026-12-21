@@ -442,3 +442,268 @@ func TestHandshakeCertificateTimeouts(t *testing.T) {
 		}
 	})
 }
+
+// delayedLoadStorage delays Load calls, simulating the slow storage
+// reads of a process that is still starting up.
+type delayedLoadStorage struct {
+	Storage
+	delay atomic.Int64 // nanoseconds
+}
+
+func (s *delayedLoadStorage) Load(ctx context.Context, key string) ([]byte, error) {
+	if d := time.Duration(s.delay.Load()); d > 0 {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.Storage.Load(ctx, key)
+}
+
+// failingLoadStorage delays Load calls by delay, then fails them with
+// err, simulating a storage backend whose reads fail at startup.
+type failingLoadStorage struct {
+	Storage
+	delay time.Duration
+	err   error
+}
+
+func (s *failingLoadStorage) Load(ctx context.Context, key string) ([]byte, error) {
+	if s.delay > 0 {
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, s.err
+}
+
+// managedLoadTestConfig returns a Config backed by storage, set up the
+// same way as in production at process startup: an ACME issuer, OCSP
+// stapling and ARI disabled, and an empty certificate cache.
+func managedLoadTestConfig(storage Storage) (*Config, *ACMEIssuer) {
+	am := &ACMEIssuer{CA: "https://example.com/acme/directory"}
+	cfg := &Config{
+		Issuers:    []Issuer{am},
+		Storage:    storage,
+		Logger:     defaultTestLogger,
+		DisableARI: true,
+		certCache: &Cache{
+			cache:      make(map[string]Certificate),
+			cacheIndex: make(map[string][]string),
+			logger:     defaultTestLogger,
+		},
+	}
+	cfg.OCSP.DisableStapling = true
+	return cfg, am
+}
+
+// TestGetCertificateWaitsForManagedLoad is a regression test for
+// https://github.com/caddyserver/caddy/issues/8431: a certificate that
+// is already in storage must be served to a handshake that arrives
+// while ManageAsync is still loading it in the background, as happens
+// at process startup; before the fix, such a handshake failed with
+// "no certificate available".
+func TestGetCertificateWaitsForManagedLoad(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name       string
+		managed    string // name passed to ManageAsync
+		serverName string // SNI sent by the client
+	}{
+		{name: "exact name", managed: "example.test", serverName: "example.test"},
+		{name: "wildcard", managed: "*.example.test", serverName: "s1.example.test"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage := &delayedLoadStorage{Storage: &FileStorage{Path: t.TempDir()}}
+			cfg, am := managedLoadTestConfig(storage)
+
+			// a previous run already issued and stored a valid cert
+			res := testIssuedCertResource(t, am, tc.managed, time.Now().Add(-time.Hour))
+			if err := cfg.saveCertResource(ctx, am, res); err != nil {
+				t.Fatalf("storing cert resource: %v", err)
+			}
+
+			// storage reads become slow: the startup window
+			const delay = 250 * time.Millisecond
+			storage.delay.Store(int64(delay))
+
+			// background certificate management begins, as at process startup
+			if err := cfg.ManageAsync(ctx, []string{tc.managed}); err != nil {
+				t.Fatalf("ManageAsync: %v", err)
+			}
+
+			// a handshake arrives immediately, while the initial load
+			// is still in flight; it must wait for the load and then
+			// be served the certificate
+			hello := &tls.ClientHelloInfo{ServerName: tc.serverName, Conn: testConn{}}
+			start := time.Now()
+			cert, err := cfg.GetCertificate(hello)
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("expected handshake during initial managed load to succeed, got: %v", err)
+			}
+			if cert == nil || cert.Leaf == nil {
+				t.Fatalf("expected a certificate, got: %v", cert)
+			}
+			if elapsed < delay {
+				t.Errorf("expected handshake to wait for the managed load (at least %v), but it returned after %v", delay, elapsed)
+			}
+		})
+	}
+}
+
+// TestGetCertificateManagedLoadFailure verifies that a handshake whose
+// name's managed load fails does not hang: once the load is over, the
+// handshake falls through to the usual "no certificate available"
+// error, promptly.
+func TestGetCertificateManagedLoadFailure(t *testing.T) {
+	ctx := context.Background()
+	const domain = "example.test"
+
+	storage := &failingLoadStorage{
+		Storage: &FileStorage{Path: t.TempDir()},
+		delay:   300 * time.Millisecond,
+		err:     errors.New("simulated storage failure"),
+	}
+	cfg, _ := managedLoadTestConfig(storage)
+
+	if err := cfg.ManageAsync(ctx, []string{domain}); err != nil {
+		t.Fatalf("ManageAsync: %v", err)
+	}
+
+	hello := &tls.ClientHelloInfo{ServerName: domain, Conn: testConn{}}
+	start := time.Now()
+	_, err := cfg.GetCertificate(hello)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "no certificate available") {
+		t.Fatalf("expected 'no certificate available' error after failed managed load, got: %v", err)
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("handshake took %v after a failed managed load; it must not hang", elapsed)
+	}
+}
+
+// TestWaitForManagedLoad checks when handshakes that miss the cache wait for
+// certificates being loaded by ManageAsync, and that they don't wait longer
+// than necessary.
+func TestWaitForManagedLoad(t *testing.T) {
+	const name, wildcard = "s1.example.test", "*.example.test"
+	never := time.Duration(-1)
+
+	type load struct {
+		name     string
+		duration time.Duration
+		fail     bool // finishes without caching a certificate
+	}
+	for _, tc := range []struct {
+		desc        string
+		cached      string // certificate in the cache from the start
+		loads       []load
+		serverName  string
+		defaultName string
+		onDemand    bool
+		wait        time.Duration
+		expect      string // empty if no certificate is expected
+	}{
+		{desc: "nothing loading", serverName: name},
+		{desc: "unrelated load", serverName: name, loads: []load{{name: "other.test", duration: never}}},
+		{desc: "exact before wildcard", serverName: name, wait: time.Second, expect: name,
+			loads: []load{{name: name, duration: time.Second}, {name: wildcard, duration: never}}},
+		{desc: "wildcard before exact", serverName: name, wait: time.Second, expect: wildcard,
+			loads: []load{{name: name, duration: never}, {name: wildcard, duration: time.Second}}},
+		{desc: "exact fails before wildcard loads", serverName: name, wait: 2 * time.Second, expect: wildcard,
+			loads: []load{{name: name, duration: time.Second, fail: true}, {name: wildcard, duration: 2 * time.Second}}},
+		{desc: "all fail", serverName: name, wait: 2 * time.Second,
+			loads: []load{{name: name, duration: time.Second, fail: true}, {name: wildcard, duration: 2 * time.Second, fail: true}}},
+		{desc: "stuck", serverName: name, wait: managedLoadWaitTimeout,
+			loads: []load{{name: name, duration: never}}},
+		{desc: "stuck with another load of same name", serverName: name, wait: time.Second, expect: name,
+			loads: []load{{name: name, duration: never}, {name: name, duration: time.Second}}},
+		{desc: "fails before another load of same name", serverName: name, wait: 2 * time.Second, expect: name,
+			loads: []load{{name: name, duration: time.Second, fail: true}, {name: name, duration: 2 * time.Second}}},
+		{desc: "no SNI with default loading", defaultName: name, wait: time.Second, expect: name,
+			loads: []load{{name: name, duration: time.Second}}},
+		{desc: "no SNI with default cached", cached: name, defaultName: name, expect: name,
+			loads: []load{{name: name, duration: never}}},
+		{desc: "on-demand doesn't wait", serverName: name, onDemand: true,
+			loads: []load{{name: wildcard, duration: never}}},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg, issuer := managedLoadTestConfig(nil)
+				cfg.DefaultServerName = tc.defaultName
+				if tc.onDemand {
+					cfg.OnDemand = &OnDemandConfig{DecisionFunc: func(context.Context, string) error { return ErrCertDenied }}
+				}
+				makeCert := func(name string) Certificate {
+					res := testIssuedCertResource(t, issuer, name, time.Now().Add(-time.Hour))
+					cert, err := makeCertificate(res.CertificatePEM, res.PrivateKeyPEM)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return cert
+				}
+				if tc.cached != "" {
+					cfg.certCache.cacheCertificate(makeCert(tc.cached))
+				}
+				for _, l := range tc.loads {
+					end := cfg.certCache.beginManagedLoad(l.name)
+					if l.duration == never {
+						defer end()
+						continue
+					}
+					cert := makeCert(l.name)
+					time.AfterFunc(l.duration, func() {
+						if !l.fail {
+							cfg.certCache.cacheCertificate(cert)
+						}
+						end()
+					})
+				}
+
+				start := time.Now()
+				cert, err := cfg.GetCertificate(&tls.ClientHelloInfo{ServerName: tc.serverName, Conn: testConn{}})
+				if elapsed := time.Since(start); elapsed != tc.wait {
+					t.Errorf("expected to wait %v, but waited %v", tc.wait, elapsed)
+				}
+				if tc.expect == "" {
+					if err == nil {
+						t.Error("expected an error")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if actual := cert.Leaf.DNSNames[0]; actual != tc.expect {
+					t.Errorf("expected certificate for %s, got %s", tc.expect, actual)
+				}
+			})
+		})
+	}
+}
+
+func TestWaitForManagedLoadCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, _ := managedLoadTestConfig(nil)
+		end := cfg.certCache.beginManagedLoad("example.test")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		start := time.Now()
+		_, err := cfg.getCertDuringHandshake(ctx, &tls.ClientHelloInfo{ServerName: "example.test", Conn: testConn{}}, true)
+		if err == nil {
+			t.Error("expected an error")
+		}
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Errorf("expected to stop waiting when context is done, but waited %v", elapsed)
+		}
+		end()
+		if len(cfg.certCache.managedLoads) != 0 {
+			t.Error("finished load was not removed")
+		}
+	})
+}

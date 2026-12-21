@@ -66,6 +66,11 @@ type Cache struct {
 	// Protects the cache, cacheIndex and expiration state
 	mu sync.RWMutex
 
+	// Names whose certificates ManageAsync is loading right now;
+	// see waitForManagedLoad. Allocated when first needed.
+	managedLoads   map[string]*managedLoad
+	managedLoadsMu sync.Mutex
+
 	// Close this channel to cancel asset maintenance
 	stopChan chan struct{}
 
