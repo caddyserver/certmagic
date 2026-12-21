@@ -269,7 +269,9 @@ type OnDemandConfig struct {
 	// whether a certificate can be obtained or renewed
 	// for the given name. If an error is returned, the
 	// request will be denied. IDNs will be given as
-	// punycode.
+	// punycode. To distinguish an explicit policy denial
+	// from a failure to evaluate the policy, return or
+	// wrap ErrCertDenied for the denial.
 	DecisionFunc func(ctx context.Context, name string) error
 
 	// Sources for getting new, unmanaged certificates.

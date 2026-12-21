@@ -39,8 +39,8 @@ import (
 type Certificate struct {
 	tls.Certificate
 
-	// Names is the list of subject names this
-	// certificate is signed for.
+	// Names lists the subjects used for certificate lookup. By default,
+	// these come from the leaf certificate's SANs, excluding CommonName.
 	Names []string
 
 	// Optional; user-provided, and arbitrary.
@@ -521,33 +521,25 @@ func fillCertFromLeaf(cert *Certificate, tlsCert tls.Certificate) error {
 		cert.Certificate.Leaf = leaf
 	}
 
-	// for convenience, we do want to assemble all the
-	// subjects on the certificate into one list
-	if leaf.Subject.CommonName != "" { // TODO: CommonName is deprecated
-		cert.Names = []string{strings.ToLower(leaf.Subject.CommonName)}
-	}
+	// An issuer may set a descriptive CommonName unrelated to the SAN
+	// used to store and reload a managed certificate (see #356).
 	for _, name := range leaf.DNSNames {
-		if name != leaf.Subject.CommonName { // TODO: CommonName is deprecated
-			cert.Names = append(cert.Names, strings.ToLower(name))
-		}
+		cert.Names = append(cert.Names, strings.ToLower(name))
 	}
 	for _, ip := range leaf.IPAddresses {
-		if ipStr := ip.String(); ipStr != leaf.Subject.CommonName { // TODO: CommonName is deprecated
-			cert.Names = append(cert.Names, strings.ToLower(ipStr))
-		}
+		cert.Names = append(cert.Names, strings.ToLower(ip.String()))
 	}
 	for _, email := range leaf.EmailAddresses {
-		if email != leaf.Subject.CommonName { // TODO: CommonName is deprecated
-			cert.Names = append(cert.Names, strings.ToLower(email))
-		}
+		cert.Names = append(cert.Names, strings.ToLower(email))
 	}
 	for _, u := range leaf.URIs {
-		if u.String() != leaf.Subject.CommonName { // TODO: CommonName is deprecated
-			cert.Names = append(cert.Names, u.String())
-		}
+		cert.Names = append(cert.Names, u.String())
 	}
 	if len(cert.Names) == 0 {
-		return fmt.Errorf("certificate has no names")
+		if leaf.Subject.CommonName != "" {
+			return fmt.Errorf("certificate has only a CommonName and requires a subject alternative name")
+		}
+		return fmt.Errorf("certificate has no SANs")
 	}
 
 	cert.hash = hashCertificateChain(cert.Certificate.Certificate)

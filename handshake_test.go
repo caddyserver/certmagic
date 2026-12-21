@@ -23,12 +23,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
-	"math/big"
+  "fmt"
+  "math/big"
 	"net"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -87,14 +89,10 @@ func TestGetCertificate(t *testing.T) {
 		t.Errorf("Got wrong certificate, expected wildcard: %v", cert)
 	}
 
-	// When cache is NOT empty but there's no SNI
-	if _, err := cfg.GetCertificate(helloNoSNI); err == nil {
-		t.Errorf("Expected TLS allert when no SNI and no DefaultServerName, but got: %v", err)
-	}
-
-	// When no certificate matches, raise an alert
-	if _, err := cfg.GetCertificate(helloNoMatch); err == nil {
-		t.Errorf("Expected an error when no certificate matched the SNI, got: %v", err)
+	for _, h := range []*tls.ClientHelloInfo{helloNoSNI, helloNoMatch} {
+		if _, err := cfg.GetCertificate(h); !errors.Is(err, ErrCertNotAvailable) {
+			t.Errorf("SNI %q: expected ErrCertNotAvailable, got %v", h.ServerName, err)
+		}
 	}
 
 	// When default SNI is set and SNI is missing, retrieve default cert
@@ -375,4 +373,72 @@ func mustIssueCertificateForPublicKey(t *testing.T, publicKey any, dnsNames []st
 	}
 
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestHandshakeCertificateErrors(t *testing.T) {
+	hello := &tls.ClientHelloInfo{ServerName: "missing.example.com"}
+	if _, err := DefaultCertificateSelector(hello, nil); !errors.Is(err, ErrCertNotAvailable) {
+		t.Errorf("empty selection: got %v, want ErrCertNotAvailable", err)
+	}
+
+	unavailable := errors.New("permission service unavailable")
+	for _, tc := range []struct {
+		name, subject     string
+		decisionErr, want error
+	}{
+		{"allowlist denial", "missing.example.com", nil, ErrCertDenied},
+		{"explicit denial", "denied.example.com", fmt.Errorf("policy: %w", ErrCertDenied), ErrCertDenied},
+		{"permission service failure", "error.example.com", unavailable, unavailable},
+		{"invalid IDNA", "bad name.example.com", nil, ErrInvalidSubject},
+		{"invalid subject", "example.com.", nil, ErrInvalidSubject},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			od := &OnDemandConfig{hostAllowlist: map[string]struct{}{"allowed.example.com": {}}}
+			if tc.decisionErr != nil {
+				od.DecisionFunc = func(context.Context, string) error { return tc.decisionErr }
+			}
+			cfg := &Config{Logger: defaultTestLogger, certCache: &Cache{}, OnDemand: od}
+			_, err := cfg.GetCertificate(&tls.ClientHelloInfo{ServerName: tc.subject})
+			for _, target := range []error{ErrCertNotAvailable, ErrCertDenied, ErrInvalidSubject, unavailable} {
+				if errors.Is(err, target) != (target == tc.want) {
+					t.Errorf("got %v, expected only %v to match, checking %v", err, tc.want, target)
+				}
+			}
+		})
+	}
+}
+
+func TestHandshakeCertificateTimeouts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const name = "timeout.example.com"
+		hello := &tls.ClientHelloInfo{ServerName: name}
+		cfg := &Config{Logger: defaultTestLogger, certCache: &Cache{}}
+		ctx := t.Context()
+
+		// Simulate in-flight operations that never finish.
+		certLoadWaitChansMu.Lock()
+		certLoadWaitChans[name] = &certLoadWaiter{done: make(chan struct{})}
+		certLoadWaitChansMu.Unlock()
+		obtainCertWaitChansMu.Lock()
+		obtainCertWaitChans[name] = make(chan struct{})
+		obtainCertWaitChansMu.Unlock()
+		defer func() {
+			certLoadWaitChansMu.Lock()
+			delete(certLoadWaitChans, name)
+			certLoadWaitChansMu.Unlock()
+			obtainCertWaitChansMu.Lock()
+			delete(obtainCertWaitChans, name)
+			obtainCertWaitChansMu.Unlock()
+		}()
+
+		if _, err := cfg.getCertDuringHandshake(ctx, hello, true); !errors.Is(err, ErrCertTimeout) {
+			t.Errorf("load: got %v, want ErrCertTimeout", err)
+		}
+		if _, err := cfg.obtainOnDemandCertificate(ctx, hello); !errors.Is(err, ErrCertTimeout) {
+			t.Errorf("obtain: got %v, want ErrCertTimeout", err)
+		}
+		if _, err := cfg.renewDynamicCertificate(ctx, hello, Certificate{}); !errors.Is(err, ErrCertTimeout) {
+			t.Errorf("renew: got %v, want ErrCertTimeout", err)
+		}
+	})
 }
