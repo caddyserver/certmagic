@@ -401,12 +401,58 @@ func TestReloadManagedCertificateIgnoresCommonName(t *testing.T) {
 	}
 }
 
-func TestFillCertFromLeafRequiresSAN(t *testing.T) {
-	for _, cn := range []string{"", "example.com"} {
-		leaf := &x509.Certificate{Subject: pkix.Name{CommonName: cn}}
-		cert := tls.Certificate{Certificate: [][]byte{{1}}, Leaf: leaf}
-		if err := fillCertFromLeaf(new(Certificate), cert); err == nil {
-			t.Errorf("accepted certificate without SANs (CommonName %q)", cn)
+func TestFillCertFromLeafNames(t *testing.T) {
+	for _, tc := range []struct {
+		commonName string
+		dnsNames   []string
+		want       []string
+	}{
+		{},
+		{commonName: "Example.com", want: []string{"example.com"}},
+		{commonName: "Some Certificate", dnsNames: []string{"example.com"}, want: []string{"example.com"}},
+	} {
+		leaf := &x509.Certificate{Subject: pkix.Name{CommonName: tc.commonName}, DNSNames: tc.dnsNames}
+		var cert Certificate
+		err := fillCertFromLeaf(&cert, tls.Certificate{Certificate: [][]byte{{1}}, Leaf: leaf})
+		if (err == nil) != (tc.want != nil) || !reflect.DeepEqual(cert.Names, tc.want) {
+			t.Errorf("CommonName %q and SANs %q: got %q (error: %v), want %q", tc.commonName, tc.dnsNames, cert.Names, err, tc.want)
 		}
+	}
+}
+
+// Issuers can add names and sort them. Maintenance must still
+// find the certificate under the name that it was obtained for.
+func TestManagedCertificateNameOrder(t *testing.T) {
+	const domain = "www.example.com"
+	cfg, issuer, _, _ := testLocalCacheConfig(t)
+	cfg.OCSP.DisableStapling = true
+	now := time.Now()
+	res := testCertResource(issuer, domain)
+	_, key, pem := mustIssueTestCertificate(t, &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     []string{"a.example.com", "example.com", domain},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+	}, nil, nil)
+	res.CertificatePEM = pem
+	var err error
+	if res.PrivateKeyPEM, err = PEMEncodePrivateKey(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.saveCertResource(t.Context(), issuer, res); err != nil {
+		t.Fatal(err)
+	}
+	cert, err := cfg.CacheManagedCertificate(t.Context(), domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{domain, "a.example.com", "example.com"}; !reflect.DeepEqual(cert.Names, want) {
+		t.Errorf("got names %q, want %q", cert.Names, want)
+	}
+	if _, err := cfg.managedCertInStorageNeedsRenewal(t.Context(), cert); err != nil {
+		t.Errorf("certificate not found in storage: %v", err)
+	}
+	if _, err := cfg.reloadManagedCertificate(t.Context(), cert); err != nil {
+		t.Errorf("reloading certificate: %v", err)
 	}
 }
