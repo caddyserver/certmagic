@@ -31,6 +31,23 @@ import (
 	"golang.org/x/net/idna"
 )
 
+var (
+	// ErrCertDenied indicates an explicit denial by the on-demand allowlist
+	// or a DecisionFunc that returns or wraps this error.
+	ErrCertDenied = errors.New("certificate denied")
+
+	// ErrInvalidSubject indicates that a handshake name failed IDNA conversion
+	// or did not pass SubjectQualifiesForCert.
+	ErrInvalidSubject = errors.New("subject name does not qualify for certificate")
+
+	// ErrCertNotAvailable indicates that no matching certificate is available.
+	ErrCertNotAvailable = errors.New("no certificate available")
+
+	// ErrCertTimeout indicates that a handshake timed out waiting for another
+	// goroutine to load, obtain, or renew a certificate.
+	ErrCertTimeout = errors.New("timed out waiting")
+)
+
 // GetCertificate gets a certificate to satisfy clientHello. In getting
 // the certificate, it abides the rules and settings defined in the Config
 // that matches clientHello.ServerName. It tries to get certificates in
@@ -242,7 +259,7 @@ func DefaultCertificateSelector(hello *tls.ClientHelloInfo, choices []Certificat
 		return choices[0], nil
 	}
 	if len(choices) == 0 {
-		return Certificate{}, fmt.Errorf("no certificates available")
+		return Certificate{}, ErrCertNotAvailable
 	}
 
 	// Slow path: There are choices, so we need to check each of them.
@@ -310,7 +327,7 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 		timeout := time.NewTimer(2 * time.Minute)
 		select {
 		case <-timeout.C:
-			return Certificate{}, fmt.Errorf("timed out waiting to load certificate for %s", name)
+			return Certificate{}, fmt.Errorf("%w to load certificate for %s", ErrCertTimeout, name)
 		case <-ctx.Done():
 			timeout.Stop()
 			return Certificate{}, ctx.Err()
@@ -420,7 +437,7 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 		zap.Bool("load_or_obtain_if_necessary", loadOrObtainIfNecessary),
 		zap.Bool("on_demand", cfg.OnDemand != nil))
 
-	return Certificate{}, fmt.Errorf("no certificate available for '%s'", name)
+	return Certificate{}, fmt.Errorf("%w for '%s'", ErrCertNotAvailable, name)
 }
 
 // loadCertFromStorage loads the certificate for name from storage and maintains it
@@ -484,7 +501,7 @@ func (cfg *Config) checkIfCertShouldBeObtained(ctx context.Context, name string,
 		return fmt.Errorf("not configured for on-demand certificate issuance")
 	}
 	if !SubjectQualifiesForCert(name) {
-		return fmt.Errorf("subject name does not qualify for certificate: %s", name)
+		return fmt.Errorf("%w: %s", ErrInvalidSubject, name)
 	}
 	if cfg.OnDemand != nil {
 		if cfg.OnDemand.DecisionFunc != nil {
@@ -495,7 +512,7 @@ func (cfg *Config) checkIfCertShouldBeObtained(ctx context.Context, name string,
 		}
 		if len(cfg.OnDemand.hostAllowlist) > 0 {
 			if _, ok := cfg.OnDemand.hostAllowlist[name]; !ok {
-				return fmt.Errorf("certificate for '%s' is not managed", name)
+				return fmt.Errorf("%w: certificate for '%s' is not managed", ErrCertDenied, name)
 			}
 		}
 	}
@@ -530,7 +547,7 @@ func (cfg *Config) obtainOnDemandCertificate(ctx context.Context, hello *tls.Cli
 		timeout := time.NewTimer(2 * time.Minute)
 		select {
 		case <-timeout.C:
-			return Certificate{}, fmt.Errorf("timed out waiting to obtain certificate for %s", name)
+			return Certificate{}, fmt.Errorf("%w to obtain certificate for %s", ErrCertTimeout, name)
 		case <-wait:
 			timeout.Stop()
 		}
@@ -730,7 +747,7 @@ func (cfg *Config) renewDynamicCertificate(ctx context.Context, hello *tls.Clien
 		timeout := time.NewTimer(2 * time.Minute)
 		select {
 		case <-timeout.C:
-			return Certificate{}, fmt.Errorf("timed out waiting for certificate renewal of %s", name)
+			return Certificate{}, fmt.Errorf("%w for certificate renewal of %s", ErrCertTimeout, name)
 		case <-wait:
 			timeout.Stop()
 		}
@@ -907,7 +924,7 @@ func (cfg *Config) getNameFromClientHello(hello *tls.ClientHelloInfo) (string, e
 	// should never be used in the ClientHello SNI anyway.
 	name, err := idna.Lookup.ToASCII(strings.TrimSpace(hello.ServerName))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrInvalidSubject, err)
 	}
 	if name != "" {
 		return name, nil
