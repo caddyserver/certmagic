@@ -450,11 +450,29 @@ func homeDir() string {
 }
 
 func dataDir() string {
-	baseDir := filepath.Join(homeDir(), ".local", "share")
 	if xdgData := os.Getenv("XDG_DATA_HOME"); xdgData != "" {
-		baseDir = xdgData
+		return filepath.Join(xdgData, "certmagic")
 	}
-	return filepath.Join(baseDir, "certmagic")
+	legacy := filepath.Join(homeDir(), ".local", "share", "certmagic")
+	if runtime.GOOS == "windows" {
+		return windowsDataDir(legacy)
+	}
+	return legacy
+}
+
+func windowsDataDir(legacy string) string {
+	appData := os.Getenv("APPDATA")
+	if !filepath.IsAbs(appData) {
+		return legacy
+	}
+	// Only switch defaults if the old path is definitely absent. An
+	// inaccessible store must not look like a fresh installation. Never
+	// move files here: this runs at package initialization, even for
+	// applications that supply their own storage.
+	if _, err := os.Lstat(legacy); !errors.Is(err, fs.ErrNotExist) {
+		return legacy
+	}
+	return filepath.Join(appData, "certmagic")
 }
 
 // lockMeta is written into a lock file.
