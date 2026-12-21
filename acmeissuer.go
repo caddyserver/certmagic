@@ -142,6 +142,18 @@ type ACMEIssuer struct {
 	// when communicating with ACME server
 	Resolver string
 
+	// CheckTerms is called before NewAccountFunc when registering a new
+	// account with a CA that publishes terms of service. directoryURL
+	// identifies the actual CA (which may be TestCA). Return nil to accept
+	// the terms or an error to prevent registration, even if Agreed is true.
+	// Existing accounts are unaffected. If nil, non-interactive registration
+	// assumes the terms have already been accepted.
+	//
+	// This runs under the account registration lock and may run concurrently
+	// for different accounts. Use GetDirectory to present the terms beforehand
+	// and check stored consent here.
+	CheckTerms func(ctx context.Context, directoryURL, termsURL string) error
+
 	// Callback function that is called before a
 	// new ACME account is registered with the CA;
 	// it allows for last-second config changes
@@ -244,6 +256,9 @@ func NewACMEIssuer(cfg *Config, template ACMEIssuer) *ACMEIssuer {
 	}
 	if template.Resolver == "" {
 		template.Resolver = DefaultACME.Resolver
+	}
+	if template.CheckTerms == nil {
+		template.CheckTerms = DefaultACME.CheckTerms
 	}
 	if template.NewAccountFunc == nil {
 		template.NewAccountFunc = DefaultACME.NewAccountFunc

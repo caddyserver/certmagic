@@ -86,6 +86,20 @@ func (iss *ACMEIssuer) newACMEClientWithAccount(ctx context.Context, useTestCA, 
 
 		// if we are the only or first one waiting for this account, then proceed to register it while we have the lock
 		if account.Status == "" {
+			// Check consent before any registration side effects, including
+			// obtaining external account credentials in NewAccountFunc.
+			if iss.CheckTerms != nil {
+				terms, err := termsOfServiceURL(ctx, client)
+				if err != nil {
+					return nil, err
+				}
+				if terms != "" {
+					if err := iss.CheckTerms(ctx, client.Directory, terms); err != nil {
+						return nil, fmt.Errorf("checking CA terms: %w", err)
+					}
+				}
+			}
+
 			if iss.NewAccountFunc != nil {
 				// obtain lock here, since NewAccountFunc calls happen concurrently and they typically read and change the issuer
 				iss.mu.Lock()
@@ -96,35 +110,33 @@ func (iss *ACMEIssuer) newACMEClientWithAccount(ctx context.Context, useTestCA, 
 				}
 			}
 
-			// agree to terms
-			if interactive {
-				if !iss.isAgreed() {
-					var termsURL string
-					dir, err := client.GetDirectory(ctx)
-					if err != nil {
-						return nil, fmt.Errorf("getting directory: %w", err)
-					}
-					if dir.Meta != nil {
-						termsURL = dir.Meta.TermsOfService
-					}
-					if termsURL != "" {
-						agreed := iss.askUserAgreement(termsURL)
-						if !agreed {
-							return nil, fmt.Errorf("user must agree to CA terms")
-						}
-						iss.mu.Lock()
-						iss.agreed = agreed
-						iss.mu.Unlock()
-					}
-				}
-			} else {
-				// can't prompt a user who isn't there; they should
-				// have reviewed the terms beforehand
+			switch {
+			case iss.CheckTerms != nil:
+				// Consent is specific to this directory, not the whole issuer.
+				account.TermsOfServiceAgreed = true
+			case !interactive:
+				// Non-interactive callers have historically accepted terms implicitly.
 				iss.mu.Lock()
 				iss.agreed = true
 				iss.mu.Unlock()
+				account.TermsOfServiceAgreed = true
+			default:
+				if !iss.isAgreed() {
+					terms, err := termsOfServiceURL(ctx, client)
+					if err != nil {
+						return nil, err
+					}
+					if terms != "" {
+						if !iss.askUserAgreement(terms) {
+							return nil, fmt.Errorf("user must agree to CA terms")
+						}
+						iss.mu.Lock()
+						iss.agreed = true
+						iss.mu.Unlock()
+					}
+				}
+				account.TermsOfServiceAgreed = iss.isAgreed()
 			}
-			account.TermsOfServiceAgreed = iss.isAgreed()
 
 			// associate account with external binding, if configured
 			if iss.ExternalAccount != nil {
@@ -239,6 +251,29 @@ func (iss *ACMEIssuer) newACMEClient(useTestCA bool) (*acmez.Client, error) {
 	}
 
 	return client, nil
+}
+
+func termsOfServiceURL(ctx context.Context, client *acmez.Client) (string, error) {
+	dir, err := client.GetDirectory(ctx)
+	if err != nil {
+		return "", fmt.Errorf("getting directory: %w", err)
+	}
+	if dir.Meta == nil {
+		return "", nil
+	}
+	return dir.Meta.TermsOfService, nil
+}
+
+// GetDirectory returns the primary CA's ACME directory without creating
+// an account or placing an order. The result may be cached by acmez and
+// should be treated as read-only. If Meta is non-nil, Meta.TermsOfService
+// contains the CA's terms URL, if advertised.
+func (iss *ACMEIssuer) GetDirectory(ctx context.Context) (acme.Directory, error) {
+	client, err := iss.newBasicACMEClient()
+	if err != nil {
+		return acme.Directory{}, err
+	}
+	return client.GetDirectory(ctx)
 }
 
 // newBasicACMEClient sets up a basically-functional ACME client that is not capable
