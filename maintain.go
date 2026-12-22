@@ -445,22 +445,21 @@ func (certCache *Cache) updateOCSPStaples(ctx context.Context) {
 	}
 }
 
-// storageHasNewerARI returns true if the configured storage has ARI that is newer
-// than that of a certificate that is already loaded, along with the value from
-// storage.
-func (cfg *Config) storageHasNewerARI(ctx context.Context, cert Certificate) (bool, acme.RenewalInfo, error) {
-	storedCert, err := cfg.loadStoredACMECertificateMetadata(ctx, cert)
-	if err != nil || storedCert.RenewalInfo == nil || storedCert.RenewalInfo.RetryAfter == nil {
-		return false, acme.RenewalInfo{}, err
+// storedARIIsNewer returns true if storedCert, which was loaded from storage, has ARI
+// that is newer than that of the same certificate that is already loaded, along with
+// the value from storage.
+func storedARIIsNewer(cert Certificate, storedCert acme.Certificate) (bool, acme.RenewalInfo) {
+	if storedCert.RenewalInfo == nil || storedCert.RenewalInfo.RetryAfter == nil {
+		return false, acme.RenewalInfo{}
 	}
 	// prefer stored info if it has a window and the loaded one doesn't,
 	// or if the one in storage has a later RetryAfter (though I suppose
 	// it's not guaranteed, typically those will move forward in time)
 	if (!cert.ari.HasWindow() && storedCert.RenewalInfo.HasWindow()) ||
 		(cert.ari.RetryAfter == nil || storedCert.RenewalInfo.RetryAfter.After(*cert.ari.RetryAfter)) {
-		return true, *storedCert.RenewalInfo, nil
+		return true, *storedCert.RenewalInfo
 	}
-	return false, acme.RenewalInfo{}, nil
+	return false, acme.RenewalInfo{}
 }
 
 // loadStoredACMECertificateMetadata loads the stored ACME certificate data
@@ -486,7 +485,8 @@ func (cfg *Config) loadStoredACMECertificateMetadata(ctx context.Context, cert C
 
 // updateARI updates the cert's ACME renewal info, first by checking storage for a newer
 // one, or getting it from the CA if needed. The updated info is stored in storage and
-// updated in the cache. The certificate with the updated ARI is returned. If true is
+// updated in the cache. The certificate with the updated ARI is returned, or the one
+// in storage if another instance replaced it. If true is
 // returned, the ARI window or selected time has changed, and the caller should check if
 // the cert needs to be renewed now, even if there is an error.
 //
@@ -522,8 +522,28 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 		}
 	}()
 
+	storedCert, err := cfg.loadStoredACMECertificateMetadata(ctx, cert)
+
+	// if another instance replaced the certificate before it was due for renewal, for
+	// example because it was revoked or renewed manually, use that one (its ARI doesn't
+	// apply to ours)
+	if err == nil && (storedCert.RenewalInfo == nil || storedCert.RenewalInfo.UniqueIdentifier != cert.ari.UniqueIdentifier) {
+		newCert, err := cfg.loadManagedCertificate(ctx, cert.Names[0], cfg.groundTruthStorage())
+		if err != nil {
+			return cert, false, fmt.Errorf("loading certificate from storage that may have replaced ours: %w", err)
+		}
+		if newCert.hash != cert.hash {
+			if newCert.NeedsRenewal(cfg) {
+				return cert, false, nil
+			}
+			logger.Info("certificate was replaced in storage; using that one")
+			cfg.certCache.replaceCertificate(cert, newCert)
+			return newCert, false, nil
+		}
+	}
+
 	// see if the stored value has been refreshed already by another instance
-	gotNewARI, newARI, err := cfg.storageHasNewerARI(ctx, cert)
+	gotNewARI, newARI := storedARIIsNewer(cert, storedCert)
 
 	// when we're all done, log if something about the schedule is different
 	// ("WARN" level because ARI window changing may be a sign of external trouble

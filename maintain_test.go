@@ -555,3 +555,71 @@ func TestRenewAtReplacementStillMatches(t *testing.T) {
 		}
 	}
 }
+
+// ariTestIssuer returns the same renewal window again.
+type ariTestIssuer struct{ fakeIssuer }
+
+func (*ariTestIssuer) GetRenewalInfo(_ context.Context, cert Certificate) (acme.RenewalInfo, error) {
+	ari, retryAfter := cert.ari, time.Now().Add(6*time.Hour)
+	ari.RetryAfter = &retryAfter
+	return ari, nil
+}
+
+// If another instance replaced a certificate that wasn't due for renewal yet, we
+// must not apply the renewal window of the new one to the old one, but use the new one.
+func TestUpdateARIOfReplacedCertificate(t *testing.T) {
+	const name = "example.com"
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		desc         string
+		storedAge    time.Duration
+		wantReplaced bool
+	}{
+		{desc: "replaced", storedAge: time.Hour, wantReplaced: true},
+		{desc: "replaced with one that is due for renewal", storedAge: 80 * day},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			issuer := &ariTestIssuer{fakeIssuer{key: "acme"}}
+			cfg, _, _, _ := testLocalCacheConfig(t)
+			cfg.Issuers = []Issuer{issuer}
+			cfg.OCSP.DisableStapling = true
+			cfg.RenewalWindowRatio = DefaultRenewalWindowRatio
+			cfg.certCache.options.GetConfigForCert = func(Certificate) (*Config, error) { return cfg, nil }
+			save := func(id string, age, retryAfter time.Duration) {
+				t.Helper()
+				issued := time.Now().Add(-age)
+				res := testIssuedCertResource(t, issuer, name, issued)
+				ari := acme.RenewalInfo{UniqueIdentifier: id, SelectedTime: issued.Add(60 * day)}
+				ari.SuggestedWindow.Start, ari.SuggestedWindow.End = issued.Add(59*day), issued.Add(61*day)
+				next := time.Now().Add(retryAfter)
+				ari.RetryAfter = &next
+				res.IssuerData = mustJSON(acme.Certificate{RenewalInfo: &ari})
+				if err := cfg.saveCertResource(t.Context(), issuer, res); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			save("old", 50*day, -time.Minute)
+			old, err := cfg.CacheManagedCertificate(t.Context(), name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			save("new", tc.storedAge, 6*time.Hour)
+			if err := cfg.certCache.RenewManagedCertificates(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			certs := cfg.certCache.getAllMatchingCerts(name)
+			if len(certs) != 1 {
+				t.Fatalf("expected one certificate in the cache, got %d", len(certs))
+			}
+			wantID := "old"
+			if tc.wantReplaced {
+				wantID = "new"
+			}
+			if replaced := certs[0].hash != old.hash; replaced != tc.wantReplaced || certs[0].ari.UniqueIdentifier != wantID {
+				t.Errorf("got replaced=%t with renewal info of the %s certificate", replaced, certs[0].ari.UniqueIdentifier)
+			}
+		})
+	}
+}
