@@ -142,22 +142,6 @@ type ACMEIssuer struct {
 	// when communicating with ACME server
 	Resolver string
 
-	// CheckTerms is called before NewAccountFunc when registering a new
-	// account with a CA that publishes terms of service. directoryURL
-	// identifies the actual CA (which may be TestCA). Return nil to accept
-	// the terms or an error to prevent registration, even if Agreed is true.
-	// Existing accounts are unaffected. If nil, non-interactive registration
-	// assumes the terms have already been accepted.
-	//
-	// Issuance is retried after an error, unless it is an ErrNoRetry. If the
-	// terms of TestCA are not accepted, retries use CA directly. Terms may be
-	// several hours old, since directories are cached.
-	//
-	// This runs under the account registration lock and may run concurrently
-	// for different accounts. Use GetDirectory to present the terms beforehand
-	// and check stored consent here.
-	CheckTerms func(ctx context.Context, directoryURL, termsURL string) error
-
 	// Callback function that is called before a
 	// new ACME account is registered with the CA;
 	// it allows for last-second config changes
@@ -260,9 +244,6 @@ func NewACMEIssuer(cfg *Config, template ACMEIssuer) *ACMEIssuer {
 	}
 	if template.Resolver == "" {
 		template.Resolver = DefaultACME.Resolver
-	}
-	if template.CheckTerms == nil {
-		template.CheckTerms = DefaultACME.CheckTerms
 	}
 	if template.NewAccountFunc == nil {
 		template.NewAccountFunc = DefaultACME.NewAccountFunc
@@ -410,14 +391,6 @@ func (am *ACMEIssuer) Issue(ctx context.Context, csr *x509.CertificateRequest) (
 	isRetry := attempts > 0
 
 	cert, usedTestCA, err := am.doIssue(ctx, csr, attempts)
-	if isRetry && am.TestCA != "" && am.CA != am.TestCA && errors.As(err, new(termsError)) {
-		// The application doesn't accept the terms of the test CA, which is
-		// optional; don't let that prevent retries with the production CA.
-		am.Logger.Warn("terms of test CA not accepted; retrying with production CA instead",
-			zap.String("test_ca", am.TestCA),
-			zap.Error(err))
-		cert, usedTestCA, err = am.doIssue(ctx, csr, 0)
-	}
 	if err != nil {
 		return nil, err
 	}
