@@ -18,9 +18,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,10 +40,16 @@ import (
 
 // getAccountToUse will either load or create an account based on the configuration of the issuer.
 // It will try to get one from storage if one exists, and if not, it will create one, all the while
-// honoring the configured account key PEM (if any) to restrict which account is used.
+// honoring the configured account key (if any) to restrict which account is used.
 func (iss *ACMEIssuer) getAccountToUse(ctx context.Context, directory string) (acme.Account, error) {
 	var account acme.Account
 	var err error
+	if iss.AccountKey != nil {
+		if iss.AccountKeyPEM != "" {
+			return acme.Account{}, fmt.Errorf("AccountKey and AccountKeyPEM are mutually exclusive")
+		}
+		return iss.loadSignerAccount(ctx, directory, iss.AccountKey)
+	}
 	if iss.AccountKeyPEM != "" {
 		iss.Logger.Info("using configured ACME account")
 		account, err = iss.GetAccount(ctx, []byte(iss.AccountKeyPEM))
@@ -98,16 +106,99 @@ func (am *ACMEIssuer) loadAccount(ctx context.Context, ca, email string) (acme.A
 // newAccount generates a new private key for a new ACME account, but
 // it does not register or save the account.
 func (*ACMEIssuer) newAccount(email string) (acme.Account, error) {
-	var acct acme.Account
-	if email != "" {
-		acct.Contact = []string{"mailto:" + email} // TODO: should we abstract the contact scheme?
-	}
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return acct, fmt.Errorf("generating private key: %v", err)
+		return acme.Account{}, fmt.Errorf("generating private key: %v", err)
 	}
-	acct.PrivateKey = privateKey
+	return unregisteredAccount(email, privateKey), nil
+}
+
+func unregisteredAccount(email string, key crypto.Signer) acme.Account {
+	acct := acme.Account{PrivateKey: key}
+	if email != "" {
+		acct.Contact = []string{"mailto:" + email}
+	}
+	return acct
+}
+
+// GetAccountWithKey retrieves an existing account at the primary CA using
+// key. It caches the registration metadata without storing the private key.
+// It never registers an account. Set ACMEIssuer.AccountKey for automatic
+// lookup and registration during certificate management.
+func (am *ACMEIssuer) GetAccountWithKey(ctx context.Context, key crypto.Signer) (acme.Account, error) {
+	client, err := am.newBasicACMEClient()
+	if err != nil {
+		return acme.Account{}, err
+	}
+	acct, err := am.loadSignerAccount(ctx, client.Directory, key)
+	if err != nil || acct.Status != "" {
+		return acct, err
+	}
+	return am.lookupSignerAccount(ctx, client.Client, key)
+}
+
+// Include the full directory URL because issuer keys can omit query parameters.
+// Hex keeps the identifier distinct on case-insensitive storage.
+func signerAccountID(directory string, key crypto.Signer) (string, error) {
+	if key == nil {
+		return "", fmt.Errorf("missing ACME account signer")
+	}
+	acct := acme.Account{PrivateKey: key}
+	thumbprint, err := acct.Thumbprint()
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(directory+"\x00"+thumbprint))), nil
+}
+
+func (am *ACMEIssuer) signerAccountPath(directory, id string) string {
+	return path.Join(am.storageKeyCAPrefix(directory), "accounts", id+".json")
+}
+
+func (am *ACMEIssuer) loadSignerAccount(ctx context.Context, directory string, key crypto.Signer) (acme.Account, error) {
+	id, err := signerAccountID(directory, key)
+	if err != nil {
+		return acme.Account{}, err
+	}
+	data, err := am.config.Storage.Load(ctx, am.signerAccountPath(directory, id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return unregisteredAccount(am.getEmail(), key), nil
+	}
+	if err != nil {
+		return acme.Account{}, fmt.Errorf("loading ACME account: %w", err)
+	}
+	var acct acme.Account
+	if err := json.Unmarshal(data, &acct); err != nil {
+		return acme.Account{}, fmt.Errorf("decoding ACME account: %w", err)
+	}
+	if acct.Status == "" || acct.Location == "" {
+		return acme.Account{}, fmt.Errorf("incomplete ACME account metadata")
+	}
+	acct.PrivateKey = key
 	return acct, nil
+}
+
+func (am *ACMEIssuer) lookupSignerAccount(ctx context.Context, client *acme.Client, key crypto.Signer) (acme.Account, error) {
+	acct, err := client.GetAccount(ctx, acme.Account{PrivateKey: key})
+	if err != nil {
+		return acme.Account{}, fmt.Errorf("looking up ACME account: %w", err)
+	}
+	return acct, am.saveSignerAccount(ctx, client.Directory, acct)
+}
+
+func (am *ACMEIssuer) saveSignerAccount(ctx context.Context, directory string, acct acme.Account) error {
+	if acct.Location == "" || acct.Status == "" {
+		return fmt.Errorf("incomplete ACME account metadata")
+	}
+	id, err := signerAccountID(directory, acct.PrivateKey)
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(acct, "", "\t")
+	if err != nil {
+		return err
+	}
+	return am.config.Storage.Store(ctx, am.signerAccountPath(directory, id), data)
 }
 
 // GetAccount first tries loading the account with the associated private key from storage.
@@ -212,6 +303,13 @@ func (am *ACMEIssuer) saveAccount(ctx context.Context, ca string, account acme.A
 // deleteAccountLocally deletes the registration info and private key of the account
 // for the given CA from storage.
 func (am *ACMEIssuer) deleteAccountLocally(ctx context.Context, ca string, account acme.Account) error {
+	if am.AccountKey != nil {
+		id, err := signerAccountID(ca, account.PrivateKey)
+		if err != nil {
+			return err
+		}
+		return am.config.Storage.Delete(ctx, am.signerAccountPath(ca, id))
+	}
 	primaryContact := getPrimaryContact(account)
 	if err := am.config.Storage.Delete(ctx, am.storageKeyUserReg(ca, primaryContact)); err != nil {
 		return err

@@ -16,6 +16,7 @@ package certmagic
 
 import (
 	"context"
+	"crypto"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -64,6 +65,13 @@ type ACMEIssuer struct {
 	// is already created on the server and
 	// can be looked up with the ACME protocol
 	AccountKeyPEM string
+
+	// AccountKey signs ACME requests using an externally managed key.
+	// The signer must have a stable RSA or ECDSA public key and support
+	// concurrent use. The same signer is used with TestCA, if configured.
+	// CertMagic looks up or registers the account and stores only its
+	// metadata. Mutually exclusive with AccountKeyPEM.
+	AccountKey crypto.Signer `json:"-"`
 
 	// Set to true if agreed to the CA's
 	// subscriber agreement
@@ -203,7 +211,8 @@ func NewACMEIssuer(cfg *Config, template ACMEIssuer) *ACMEIssuer {
 	if template.Email == "" {
 		template.Email = DefaultACME.Email
 	}
-	if template.AccountKeyPEM == "" {
+	if template.AccountKeyPEM == "" && template.AccountKey == nil {
+		template.AccountKey = DefaultACME.AccountKey
 		template.AccountKeyPEM = DefaultACME.AccountKeyPEM
 	}
 	if !template.Agreed {
@@ -350,6 +359,9 @@ func (iss *ACMEIssuer) isAgreed() bool {
 //
 // IP certificates via ACME are defined in RFC 8738.
 func (am *ACMEIssuer) PreCheck(ctx context.Context, names []string, interactive bool) error {
+	if am.AccountKey != nil && am.AccountKeyPEM != "" {
+		return fmt.Errorf("AccountKey and AccountKeyPEM are mutually exclusive")
+	}
 	publicCAsAndIPCerts := map[string]bool{ // map of public CAs to whether they support IP certificates (last updated: Q1 2024)
 		"api.letsencrypt.org": true,  // https://letsencrypt.org/2025/07/01/issuing-our-first-ip-address-certificate/
 		"acme.zerossl.com":    false, // only supported via their API, not ACME endpoint
@@ -505,14 +517,12 @@ func (am *ACMEIssuer) doIssue(ctx context.Context, csr *x509.CertificateRequest,
 				am.Logger.Warn("ACME account does not exist on server; attempting to recreate",
 					zap.String("account_id", client.account.Location),
 					zap.Strings("account_contact", client.account.Contact),
-					zap.String("key_location", am.storageKeyUserPrivateKey(client.acmeClient.Directory, am.getEmail())),
+					zap.String("directory", client.acmeClient.Directory),
 					zap.Any("problem", prob))
 
-				// the account we have no longer exists on the CA, so we need to create a new one;
-				// we could use the same key pair, but this is a good opportunity to rotate keys
-				// (see https://caddy.community/t/acme-account-is-not-regenerated-when-acme-server-gets-reinstalled/22627)
-				// (basically this happens if the CA gets reset or reinstalled; usually just internal PKI)
-				err := am.deleteAccountLocally(ctx, client.iss.CA, client.account)
+				// Forget stale registration metadata. Externally managed keys
+				// stay with their provider and are reused on registration.
+				err := am.deleteAccountLocally(ctx, client.acmeClient.Directory, client.account)
 				if err != nil {
 					return nil, usingTestCA, fmt.Errorf("%v ACME account no longer exists on CA, but resetting our local copy of the account info failed: %v", nameSet, err)
 				}
@@ -522,6 +532,7 @@ func (am *ACMEIssuer) doIssue(ctx context.Context, csr *x509.CertificateRequest,
 				if err != nil {
 					return nil, false, err
 				}
+				params.Account = client.account
 				continue
 			}
 			return nil, usingTestCA, fmt.Errorf("%v %w (ca=%s)", nameSet, err, client.acmeClient.Directory)
