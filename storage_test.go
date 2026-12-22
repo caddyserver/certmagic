@@ -284,3 +284,31 @@ func TestStoreTxRollbackKeepsPeerValues(t *testing.T) {
 		})
 	}
 }
+
+func TestKeyBuilderSafePreventsCoalescedTraversal(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{in: "./.", want: ""},
+		{in: ".\\.", want: ""},
+		{in: ".!.", want: ""},
+		{in: "./../.", want: ""},
+		{in: "a./.b", want: "ab"},
+	} {
+		got := StorageKeys.Safe(tc.in)
+		if got != tc.want {
+			t.Errorf("Safe(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if again := StorageKeys.Safe(got); again != got {
+			t.Errorf("Safe is not idempotent for %q: Safe(%q) = %q", tc.in, got, again)
+		}
+	}
+
+	if got := StorageKeys.CertsSitePrefix("example.com-acme-ca-directory", "./."); strings.Contains(got, "..") || got == "certificates" {
+		t.Errorf("CertsSitePrefix escaped issuer directory: %q", got)
+	}
+	if got := StorageKeys.CertsSitePrefix("./.", "./."); strings.Contains(got, "..") {
+		t.Errorf("CertsSitePrefix escaped storage root: %q", got)
+	}
+}
