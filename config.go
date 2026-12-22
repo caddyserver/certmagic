@@ -958,6 +958,7 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 // also replaces the cached certificate while the issuance lock is held.
 func (cfg *Config) renewStoredCert(ctx context.Context, name string, force, retry, interactive bool, live *managedRenewal) error {
 	log := cfg.Logger.Named("renew")
+
 	// ensure storage is writeable and readable
 	// TODO: this is not necessary every time; should only perform check once every so often for each storage, which may require some global state...
 	err := cfg.checkStorage(ctx)

@@ -24,6 +24,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"io/fs"
 	"math/big"
 	"net"
 	"sync/atomic"
@@ -192,6 +193,22 @@ func TestRenewManagedCertificateFailure(t *testing.T) {
 				t.Fatal("lost working certificate after failed renewal")
 			}
 		})
+	}
+}
+
+// Unlike maintenance, a manual renewal must not
+// obtain a certificate that isn't in storage anymore.
+func TestRenewManagedCertificateMissingInStorage(t *testing.T) {
+	const name = "example.com"
+	cfg, issuer := newRenewalTest(t, name)
+	if err := cfg.Storage.Delete(t.Context(), StorageKeys.CertsSitePrefix(issuer.id, name)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{}); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("got error %v, want %v", err, fs.ErrNotExist)
+	}
+	if issuer.calls != 1 {
+		t.Errorf("a new certificate was obtained")
 	}
 }
 
