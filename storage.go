@@ -240,6 +240,12 @@ func storeTx(ctx context.Context, s Storage, all []keyValue) error {
 			value, existed := previous[key]
 			if existed {
 				restoreErr = s.Store(restoreCtx, key, value)
+				if restoreErr != nil {
+					// This could have been committed despite the error, too.
+					if current, err := s.Load(restoreCtx, key); err == nil && bytes.Equal(current, value) {
+						continue
+					}
+				}
 			}
 			if !existed || restoreErr != nil {
 				// A certificate is obtained again if its assets are incomplete,

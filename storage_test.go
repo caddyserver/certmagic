@@ -310,3 +310,45 @@ func TestStoreTxRollbackDeletesUnrestorableValue(t *testing.T) {
 		t.Errorf("certificate: got %q (error: %v), want the previous value", got, err)
 	}
 }
+
+// commitThenFailStorage saves values for failKey, but always reports an error.
+type commitThenFailStorage struct {
+	Storage
+	failKey string
+}
+
+func (s commitThenFailStorage) Store(ctx context.Context, key string, value []byte) error {
+	if err := s.Storage.Store(ctx, key, value); err != nil {
+		return err
+	}
+	if key == s.failKey {
+		return errors.New("timeout")
+	}
+	return nil
+}
+
+// Restoring a value can also succeed despite an error. It must not be deleted then.
+func TestStoreTxRollbackKeepsRestoredValue(t *testing.T) {
+	keys := []string{"site.key", "site.crt", "site.json"}
+	for _, failKey := range keys {
+		t.Run(failKey, func(t *testing.T) {
+			ctx := t.Context()
+			base := &FileStorage{Path: t.TempDir()}
+			var updated []keyValue
+			for _, key := range keys {
+				if err := base.Store(ctx, key, []byte("old")); err != nil {
+					t.Fatal(err)
+				}
+				updated = append(updated, keyValue{key, []byte("new")})
+			}
+			if err := storeTx(ctx, commitThenFailStorage{base, failKey}, updated); err == nil {
+				t.Fatal("expected an error")
+			}
+			for _, key := range keys {
+				if got, err := base.Load(ctx, key); err != nil || string(got) != "old" {
+					t.Errorf("%s: got %q (error: %v), want the previous value", key, got, err)
+				}
+			}
+		})
+	}
+}
