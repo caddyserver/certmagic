@@ -15,6 +15,7 @@
 package certmagic
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -149,7 +150,7 @@ func (certCache *Cache) RenewManagedCertificates(ctx context.Context) error {
 				storedCertNeedsRenew, err := cfg.managedCertInStorageNeedsRenewal(ctx, cert)
 				if err != nil {
 					// hmm, weird, but not a big deal, maybe it was deleted or something
-					log.Warn("error while checking if stored certificate is also expiring soon",
+					log.Warn("error checking whether stored certificate needs renewal",
 						zap.Strings("identifiers", cert.Names),
 						zap.Error(err))
 				} else if !storedCertNeedsRenew {
@@ -191,7 +192,7 @@ func (certCache *Cache) RenewManagedCertificates(ctx context.Context) error {
 	// Reload certificates that merely need to be updated in memory
 	for _, oldCert := range reloadQueue {
 		timeLeft := expiresAt(oldCert.Leaf).Sub(time.Now().UTC())
-		log.Info("certificate expires soon, but is already renewed in storage; reloading stored certificate",
+		log.Info("certificate is due for renewal, but is already renewed in storage; reloading stored certificate",
 			zap.Strings("identifiers", oldCert.Names),
 			zap.Duration("remaining", timeLeft))
 
@@ -248,13 +249,13 @@ func (certCache *Cache) queueRenewalTask(ctx context.Context, oldCert Certificat
 	// would cause a new attempt on every single maintenance tick, which is
 	// exactly the hammering that retryIntervals exists to avoid.
 	if !renewalRetrySchedule.readyFor(jobName) {
-		log.Debug("certificate expires soon, but renewal already failed recently; waiting for backoff before retrying",
+		log.Debug("certificate is due for renewal, but renewal already failed recently; waiting for backoff before retrying",
 			zap.Strings("identifiers", oldCert.Names))
 		return nil
 	}
 
 	timeLeft := expiresAt(oldCert.Leaf).Sub(time.Now().UTC())
-	log.Info("certificate expires soon; queuing for renewal",
+	log.Info("queueing certificate for renewal",
 		zap.Strings("identifiers", oldCert.Names),
 		zap.Duration("remaining", timeLeft))
 
@@ -444,22 +445,21 @@ func (certCache *Cache) updateOCSPStaples(ctx context.Context) {
 	}
 }
 
-// storageHasNewerARI returns true if the configured storage has ARI that is newer
-// than that of a certificate that is already loaded, along with the value from
-// storage.
-func (cfg *Config) storageHasNewerARI(ctx context.Context, cert Certificate) (bool, acme.RenewalInfo, error) {
-	storedCert, err := cfg.loadStoredACMECertificateMetadata(ctx, cert)
-	if err != nil || storedCert.RenewalInfo == nil || storedCert.RenewalInfo.RetryAfter == nil {
-		return false, acme.RenewalInfo{}, err
+// storedARIIsNewer returns true if storedCert, which was loaded from storage, has ARI
+// that is newer than that of the same certificate that is already loaded, along with
+// the value from storage.
+func storedARIIsNewer(cert Certificate, storedCert acme.Certificate) (bool, acme.RenewalInfo) {
+	if storedCert.RenewalInfo == nil || storedCert.RenewalInfo.RetryAfter == nil {
+		return false, acme.RenewalInfo{}
 	}
 	// prefer stored info if it has a window and the loaded one doesn't,
 	// or if the one in storage has a later RetryAfter (though I suppose
 	// it's not guaranteed, typically those will move forward in time)
 	if (!cert.ari.HasWindow() && storedCert.RenewalInfo.HasWindow()) ||
 		(cert.ari.RetryAfter == nil || storedCert.RenewalInfo.RetryAfter.After(*cert.ari.RetryAfter)) {
-		return true, *storedCert.RenewalInfo, nil
+		return true, *storedCert.RenewalInfo
 	}
-	return false, acme.RenewalInfo{}, nil
+	return false, acme.RenewalInfo{}
 }
 
 // loadStoredACMECertificateMetadata loads the stored ACME certificate data
@@ -485,7 +485,8 @@ func (cfg *Config) loadStoredACMECertificateMetadata(ctx context.Context, cert C
 
 // updateARI updates the cert's ACME renewal info, first by checking storage for a newer
 // one, or getting it from the CA if needed. The updated info is stored in storage and
-// updated in the cache. The certificate with the updated ARI is returned. If true is
+// updated in the cache. The certificate with the updated ARI is returned, or the one
+// in storage if another instance replaced it. If true is
 // returned, the ARI window or selected time has changed, and the caller should check if
 // the cert needs to be renewed now, even if there is an error.
 //
@@ -494,9 +495,9 @@ func (cfg *Config) loadStoredACMECertificateMetadata(ctx context.Context, cert C
 func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.Logger) (updatedCert Certificate, changed bool, err error) {
 	logger = logger.With(
 		zap.Strings("identifiers", cert.Names),
-		zap.String("cert_hash", cert.hash),
+		zap.String("hash", cert.hash),
 		zap.String("ari_unique_id", cert.ari.UniqueIdentifier),
-		zap.Time("cert_expiry", cert.Leaf.NotAfter))
+		zap.Time("expiration", expiresAt(cert.Leaf)))
 
 	updatedCert = cert
 	oldARI := cert.ari
@@ -521,8 +522,28 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 		}
 	}()
 
+	storedCert, err := cfg.loadStoredACMECertificateMetadata(ctx, cert)
+
+	// if another instance replaced the certificate before it was due for renewal, for
+	// example because it was revoked or renewed manually, use that one (its ARI doesn't
+	// apply to ours)
+	if err == nil && (storedCert.RenewalInfo == nil || storedCert.RenewalInfo.UniqueIdentifier != cert.ari.UniqueIdentifier) {
+		newCert, err := cfg.loadManagedCertificate(ctx, cert.Names[0], cfg.groundTruthStorage())
+		if err != nil {
+			return cert, false, fmt.Errorf("loading certificate from storage that may have replaced ours: %w", err)
+		}
+		if newCert.hash != cert.hash {
+			if newCert.NeedsRenewal(cfg) {
+				return cert, false, nil
+			}
+			logger.Info("certificate was replaced in storage; using that one")
+			cfg.certCache.replaceCertificate(cert, newCert)
+			return newCert, false, nil
+		}
+	}
+
 	// see if the stored value has been refreshed already by another instance
-	gotNewARI, newARI, err := cfg.storageHasNewerARI(ctx, cert)
+	gotNewARI, newARI := storedARIIsNewer(cert, storedCert)
 
 	// when we're all done, log if something about the schedule is different
 	// ("WARN" level because ARI window changing may be a sign of external trouble
@@ -554,7 +575,7 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 			updatedCert.ari = newARI // might as well give it the new ARI for the benefit of our caller, but it won't be updated in the cache or in storage
 			logger.Warn("loaded newer ARI from storage, but certificate is no longer in cache; newer ARI will be returned to caller, but not persisted in the cache",
 				zap.Time("selected_time", newARI.SelectedTime),
-				zap.Timep("next_update", newARI.RetryAfter),
+				zap.Timep("ari_retry_after", newARI.RetryAfter),
 				zap.String("explanation_url", newARI.ExplanationURL))
 			return
 		}
@@ -562,8 +583,8 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 		cfg.certCache.cache[cert.hash] = updatedCert
 		cfg.certCache.mu.Unlock()
 		logger.Info("reloaded ARI with newer one in storage",
-			zap.Timep("next_refresh", newARI.RetryAfter),
-			zap.Time("renewal_time", newARI.SelectedTime))
+			zap.Time("selected_time", newARI.SelectedTime),
+			zap.Timep("ari_retry_after", newARI.RetryAfter))
 		return
 	}
 
@@ -580,7 +601,7 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 				// (meaning, different from the one that issued the cert, thus the only one
 				// that would have any ARI for it) if multiple ACME CAs are configured
 				logger.Error("failed updating renewal info from ACME CA",
-					zap.String("issuer", iss.IssuerKey()),
+					zap.String("issuer_key", iss.IssuerKey()),
 					zap.Error(err))
 				continue
 			}
@@ -610,7 +631,7 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 				updatedCert.ari = newARI // might as well give it the new ARI for the benefit of our caller, but it won't be updated in the cache or in storage
 				logger.Warn("obtained ARI update, but certificate no longer in cache; ARI update will be returned to caller, but not stored",
 					zap.Time("selected_time", newARI.SelectedTime),
-					zap.Timep("next_update", newARI.RetryAfter),
+					zap.Timep("ari_retry_after", newARI.RetryAfter),
 					zap.String("explanation_url", newARI.ExplanationURL))
 				return
 			}
@@ -647,7 +668,7 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 
 			logger.Info("updated and stored ACME renewal information",
 				zap.Time("selected_time", newARI.SelectedTime),
-				zap.Timep("next_update", newARI.RetryAfter),
+				zap.Timep("ari_retry_after", newARI.RetryAfter),
 				zap.String("explanation_url", newARI.ExplanationURL))
 
 			return
@@ -837,6 +858,9 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 			}
 
 			for _, assetKey := range siteAssets {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if path.Ext(assetKey) != ".crt" {
 					continue
 				}
@@ -854,25 +878,9 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 					return fmt.Errorf("certificate file %s is malformed; error parsing PEM: %v", assetKey, err)
 				}
 
-				if expiredTime := time.Since(expiresAt(cert)); expiredTime >= gracePeriod {
-					logger.Info("certificate expired beyond grace period; cleaning up",
-						zap.String("asset_key", assetKey),
-						zap.Duration("expired_for", expiredTime),
-						zap.Duration("grace_period", gracePeriod))
-					baseName := strings.TrimSuffix(assetKey, ".crt")
-					for _, relatedAsset := range []string{
-						assetKey,
-						baseName + ".key",
-						baseName + ".json",
-					} {
-						logger.Info("deleting asset because resource expired", zap.String("asset_key", relatedAsset))
-						err := storage.Delete(ctx, relatedAsset)
-						if err != nil {
-							logger.Error("could not clean up asset related to expired certificate",
-								zap.String("base_name", baseName),
-								zap.String("related_asset", relatedAsset),
-								zap.Error(err))
-						}
+				if time.Since(expiresAt(cert)) >= gracePeriod {
+					if err := cleanupExpiredCertAsset(ctx, storage, logger, assetKey, cert, certFile); err != nil {
+						return err
 					}
 				}
 			}
@@ -912,6 +920,38 @@ func deleteEmptySiteFolder(ctx context.Context, storage Storage, logger *zap.Log
 	})
 }
 
+// cleanupExpiredCertAsset deletes the certificate if it's still the one that was
+// observed by the scan. The folder lock prevents deleting one that is being saved.
+// A renewal that finds the assets missing obtains a new certificate instead.
+func cleanupExpiredCertAsset(ctx context.Context, storage Storage, logger *zap.Logger, assetKey string, cert *x509.Certificate, observed []byte) error {
+	return withStorageFolderLock(ctx, storage, logger, path.Dir(assetKey), func() error {
+		// A save could have completed since the scan. A different certificate
+		// must be evaluated on its own merits during a subsequent scan.
+		current, err := storage.Load(ctx, assetKey)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("reloading certificate %s: %w", assetKey, err)
+		}
+		if !bytes.Equal(current, observed) {
+			return nil
+		}
+
+		logger.Info("certificate expired beyond grace period; cleaning up",
+			zap.String("asset_key", assetKey), zap.Duration("expired_for", time.Since(expiresAt(cert))))
+		base := strings.TrimSuffix(assetKey, ".crt")
+		// Remove the certificate last so a later scan can retry partial cleanup.
+		for _, key := range []string{base + ".json", base + ".key", assetKey} {
+			if err := storage.Delete(ctx, key); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				logger.Error("deleting expired certificate asset", zap.String("asset_key", key), zap.Error(err))
+				break
+			}
+		}
+		return nil
+	})
+}
+
 // forceRenew forcefully renews cert and replaces it in the cache, and returns the new certificate. It is intended
 // for use primarily in the case of cert revocation. This MUST NOT be called within a lock on cfg.certCacheMu.
 func (cfg *Config) forceRenew(ctx context.Context, logger *zap.Logger, cert Certificate) (Certificate, error) {
@@ -940,7 +980,7 @@ func (cfg *Config) forceRenew(ctx context.Context, logger *zap.Logger, cert Cert
 		if err != nil {
 			logger.Error("could not remove compromised private key from use",
 				zap.Strings("identifiers", cert.Names),
-				zap.String("issuer", cert.issuerKey),
+				zap.String("issuer_key", cert.issuerKey),
 				zap.Error(err))
 		}
 		obtainInsteadOfRenew = true
@@ -998,7 +1038,7 @@ func (cfg *Config) moveCompromisedPrivateKey(ctx context.Context, cert Certifica
 	logger.Info("removed certificate's compromised private key from use",
 		zap.String("storage_path", compromisedPrivKeyStorageKey),
 		zap.Strings("identifiers", cert.Names),
-		zap.String("issuer", cert.issuerKey))
+		zap.String("issuer_key", cert.issuerKey))
 
 	return nil
 }

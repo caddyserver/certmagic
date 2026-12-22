@@ -8,21 +8,13 @@ import (
 
 	"github.com/caddyserver/certmagic"
 	"github.com/caddyserver/certmagic/internal/testutil"
+	"github.com/caddyserver/certmagic/storagetest"
 )
 
-func TestFileStorageStoreLoad(t *testing.T) {
-	ctx := context.Background()
-	tmpDir, err := os.MkdirTemp(os.TempDir(), "certmagic*")
-	testutil.RequireNoError(t, err, "allocating tmp dir")
-	defer os.RemoveAll(tmpDir)
-	s := &certmagic.FileStorage{
-		Path: tmpDir,
-	}
-	err = s.Store(ctx, "foo", []byte("bar"))
-	testutil.RequireNoError(t, err)
-	dat, err := s.Load(ctx, "foo")
-	testutil.RequireNoError(t, err)
-	testutil.RequireEqualValues(t, dat, []byte("bar"))
+func TestFileStorage(t *testing.T) {
+	storagetest.TestStorage(t, func(t *testing.T) certmagic.Storage {
+		return &certmagic.FileStorage{Path: t.TempDir()}
+	})
 }
 
 func TestFileStorageStoreLoadRace(t *testing.T) {

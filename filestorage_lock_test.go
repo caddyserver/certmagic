@@ -1,0 +1,153 @@
+package certmagic
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// A crash during refresh can leave a lock file without usable timestamps.
+// Backdate the file to model a stale lock without sleeping.
+func TestFileStorageLockUnreadableLockfile(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content []byte
+	}{
+		{name: "empty"},
+		{name: "missing timestamps", content: []byte("{}")},
+		{
+			name: "truncated",
+			// left behind if a process dies between the truncate and the
+			// write in updateLockfileFreshness
+			content: []byte(`{"created":"2024-01-01T00:00:00Z","upda`),
+		},
+		{
+			name: "zero-filled",
+			// some file systems leave a zero-filled file after a crash
+			// instead of a truncated one
+			content: make([]byte, 98),
+		},
+		{
+			name: "partially decodable",
+			// the decoder can populate Created before it trips over a
+			// corrupted Updated, so a decodable prefix must not make a
+			// corrupt lock file look fresh
+			content: []byte(fmt.Sprintf(`{"created":%q,"updated":"not-a-timestamp"}`,
+				time.Now().Format(time.RFC3339Nano))),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := &FileStorage{Path: t.TempDir()}
+			const name = "issue_cert_example.com"
+
+			lockFile := s.lockFilename(name)
+			if err := os.MkdirAll(filepath.Dir(lockFile), 0700); err != nil {
+				t.Fatalf("creating lock dir: %v", err)
+			}
+			if err := os.WriteFile(lockFile, tc.content, 0600); err != nil {
+				t.Fatalf("writing unreadable lock file: %v", err)
+			}
+
+			past := time.Now().Add(-3 * lockFreshnessInterval)
+			if err := os.Chtimes(lockFile, past, past); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+
+			if ok, err := s.TryLock(ctx, name); err != nil || !ok {
+				t.Fatalf("TryLock on stale lock: got %v, %v; want true, nil", ok, err)
+			}
+
+			// the unreadable lock file must have been replaced by a valid one
+			contents, err := os.ReadFile(lockFile)
+			if err != nil {
+				t.Fatalf("reading acquired lock file: %v", err)
+			}
+			var meta lockMeta
+			if err := json.Unmarshal(contents, &meta); err != nil {
+				t.Fatalf("lock file was not replaced with valid metadata: %v (contents: %q)", err, contents)
+			}
+
+			if meta.Created.IsZero() || fileLockIsStale(meta) {
+				t.Fatal("new lock is not fresh")
+			}
+			if err := s.Unlock(ctx, name); err != nil {
+				t.Fatalf("Unlock(): %v", err)
+			}
+		})
+	}
+}
+
+// A writer may be paused between truncating and rewriting a live lock.
+func TestFileStorageLockDuringRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &FileStorage{Path: t.TempDir()}
+		const name = "refresh"
+		filename := s.lockFilename(name)
+		if err := os.MkdirAll(s.lockDir(), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filename, []byte(`{"updated":`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		if err := os.Chtimes(filename, now, now); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), lockFreshnessInterval)
+		defer cancel()
+		// Let the refresher observe the unlock before leaving the fake clock.
+		defer func() {
+			synctest.Wait()
+			time.Sleep(2 * lockFreshnessInterval)
+		}()
+		if err := s.Lock(ctx, name); !errors.Is(err, context.DeadlineExceeded) {
+			if err == nil {
+				_ = s.Unlock(t.Context(), name)
+			}
+			t.Fatalf("Lock during refresh: got %v, want deadline exceeded", err)
+		}
+		if _, err := os.Stat(filename); err != nil {
+			t.Fatal(err)
+		}
+		recoveryCtx, stop := context.WithTimeout(t.Context(), 3*lockFreshnessInterval)
+		defer stop()
+		if err := s.Lock(recoveryCtx, name); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Unlock(t.Context(), name); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// A directory at the lock path fails to read. Even if its timestamp is
+// old, a filesystem error must not authorize deleting it.
+func TestFileStorageLockReadError(t *testing.T) {
+	s := &FileStorage{Path: t.TempDir()}
+	const name = "read-error"
+	filename := s.lockFilename(name)
+	if err := os.MkdirAll(filename, 0700); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-3 * lockFreshnessInterval)
+	if err := os.Chtimes(filename, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.TryLock(t.Context(), name); ok || err == nil {
+		t.Fatalf("TryLock on directory: got %v, %v; want false and a read error", ok, err)
+	}
+	if info, err := os.Stat(filename); err != nil || !info.IsDir() {
+		t.Fatalf("lock directory no longer present: %v", err)
+	}
+}

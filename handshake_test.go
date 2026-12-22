@@ -15,14 +15,22 @@ package certmagic
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+  "fmt"
+  "math/big"
 	"net"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -81,14 +89,10 @@ func TestGetCertificate(t *testing.T) {
 		t.Errorf("Got wrong certificate, expected wildcard: %v", cert)
 	}
 
-	// When cache is NOT empty but there's no SNI
-	if _, err := cfg.GetCertificate(helloNoSNI); err == nil {
-		t.Errorf("Expected TLS allert when no SNI and no DefaultServerName, but got: %v", err)
-	}
-
-	// When no certificate matches, raise an alert
-	if _, err := cfg.GetCertificate(helloNoMatch); err == nil {
-		t.Errorf("Expected an error when no certificate matched the SNI, got: %v", err)
+	for _, h := range []*tls.ClientHelloInfo{helloNoSNI, helloNoMatch} {
+		if _, err := cfg.GetCertificate(h); !errors.Is(err, ErrCertNotAvailable) {
+			t.Errorf("SNI %q: expected ErrCertNotAvailable, got %v", h.ServerName, err)
+		}
 	}
 
 	// When default SNI is set and SNI is missing, retrieve default cert
@@ -110,6 +114,102 @@ func TestGetCertificate(t *testing.T) {
 		t.Errorf("Got an error with no SNI but matching IP, but shouldn't have: %v", err)
 	} else if cert == nil || len(cert.Leaf.IPAddresses) == 0 {
 		t.Errorf("Expected IP cert, got: %v", cert)
+	}
+}
+
+func TestGetCertDuringHandshakeWildcard(t *testing.T) {
+	const wildcardName, serverName = "*.example.com", "test.example.com"
+	for _, tc := range []struct {
+		name                             string
+		cached, valid, storedExact, deny bool
+		wantName                         string
+		wantIssued                       int32
+	}{
+		{name: "expired in cache", cached: true, wantName: serverName, wantIssued: 1},
+		{name: "expired in storage", wantName: serverName, wantIssued: 1},
+		{name: "exact in storage", cached: true, storedExact: true, wantName: serverName},
+		{name: "valid in cache", cached: true, valid: true, wantName: wildcardName},
+		{name: "valid in storage", valid: true, wantName: wildcardName},
+		{name: "issuance denied", cached: true, deny: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			certCache := &Cache{
+				cache:      make(map[string]Certificate),
+				cacheIndex: make(map[string][]string),
+				logger:     defaultTestLogger,
+			}
+
+			issuer := &handshakeTestIssuer{t: t}
+			cfg := newWithCache(certCache, Config{
+				Issuers:  []Issuer{issuer},
+				Storage:  &FileStorage{Path: t.TempDir()},
+				Logger:   defaultTestLogger,
+				OnDemand: &OnDemandConfig{},
+				OCSP:     OCSPConfig{DisableStapling: true},
+			})
+			certCache.options = CacheOptions{
+				GetConfigForCert:   func(Certificate) (*Config, error) { return cfg, nil },
+				RenewCheckInterval: DefaultRenewCheckInterval,
+				OCSPCheckInterval:  DefaultOCSPCheckInterval,
+				Logger:             defaultTestLogger,
+			}
+
+			now := time.Now()
+			save := func(name string, valid bool) {
+				t.Helper()
+				key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				keyPEM, err := PEMEncodePrivateKey(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				expiry := now.Add(-2 * time.Hour)
+				if valid {
+					expiry = now.Add(24 * time.Hour)
+				}
+				if err := cfg.saveCertResource(ctx, issuer, CertificateResource{
+					SANs:           []string{name},
+					CertificatePEM: mustIssueCertificateForPublicKey(t, key.Public(), []string{name}, now.Add(-4*time.Hour), expiry),
+					PrivateKeyPEM:  keyPEM,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			save(wildcardName, tc.valid)
+			if tc.cached {
+				if _, err := cfg.CacheManagedCertificate(ctx, wildcardName); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.storedExact {
+				save(serverName, true)
+			}
+
+			denied := errors.New("issuance denied")
+			if tc.deny {
+				cfg.OnDemand.DecisionFunc = func(context.Context, string) error { return denied }
+			}
+			hello := &tls.ClientHelloInfo{ServerName: serverName}
+			cert, err := cfg.getCertDuringHandshake(ctx, hello, true)
+			if tc.deny {
+				if !errors.Is(err, denied) || issuer.issued.Load() != 0 {
+					t.Fatalf("expected denial without issuance, got err=%v, issued=%d", err, issuer.issued.Load())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cert.Names) != 1 || cert.Names[0] != tc.wantName || cert.Expired() {
+				t.Fatalf("got %v, expired=%v; want valid %s", cert.Names, cert.Expired(), tc.wantName)
+			}
+			if got := issuer.issued.Load(); got != tc.wantIssued {
+				t.Fatalf("issued %d times, want %d", got, tc.wantIssued)
+			}
+		})
 	}
 }
 
@@ -226,4 +326,384 @@ func TestGetCertDuringHandshakeWaiterErrorPropagation(t *testing.T) {
 	if got := decisionCalls.Load(); got != 1 {
 		t.Errorf("expected exactly 1 decision-func call (leader only), got %d", got)
 	}
+}
+
+type handshakeTestIssuer struct {
+	t      *testing.T
+	issued atomic.Int32
+}
+
+func (i *handshakeTestIssuer) Issue(ctx context.Context, csr *x509.CertificateRequest) (*IssuedCertificate, error) {
+	i.t.Helper()
+	i.issued.Add(1)
+
+	now := time.Now()
+	certPEM := mustIssueCertificateForPublicKey(i.t, csr.PublicKey, csr.DNSNames, now.Add(-time.Hour), now.Add(time.Hour))
+	return &IssuedCertificate{Certificate: certPEM}, nil
+}
+
+func (i *handshakeTestIssuer) IssuerKey() string { return "handshake_test" }
+
+func mustIssueCertificateForPublicKey(t *testing.T, publicKey any, dnsNames []string, notBefore, notAfter time.Time) []byte {
+	t.Helper()
+
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating issuer key: %v", err)
+	}
+
+	commonName := ""
+	if len(dnsNames) > 0 {
+		commonName = dnsNames[0]
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(time.Now().UnixNano()),
+		Subject:               pkix.Name{CommonName: commonName},
+		DNSNames:              dnsNames,
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, publicKey, signer)
+	if err != nil {
+		t.Fatalf("creating certificate: %v", err)
+	}
+
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestHandshakeCertificateErrors(t *testing.T) {
+	hello := &tls.ClientHelloInfo{ServerName: "missing.example.com"}
+	if _, err := DefaultCertificateSelector(hello, nil); !errors.Is(err, ErrCertNotAvailable) {
+		t.Errorf("empty selection: got %v, want ErrCertNotAvailable", err)
+	}
+
+	unavailable := errors.New("permission service unavailable")
+	for _, tc := range []struct {
+		name, subject     string
+		decisionErr, want error
+	}{
+		{"allowlist denial", "missing.example.com", nil, ErrCertDenied},
+		{"explicit denial", "denied.example.com", fmt.Errorf("policy: %w", ErrCertDenied), ErrCertDenied},
+		{"permission service failure", "error.example.com", unavailable, unavailable},
+		{"invalid IDNA", "bad name.example.com", nil, ErrInvalidSubject},
+		{"invalid subject", "example.com.", nil, ErrInvalidSubject},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			od := &OnDemandConfig{hostAllowlist: map[string]struct{}{"allowed.example.com": {}}}
+			if tc.decisionErr != nil {
+				od.DecisionFunc = func(context.Context, string) error { return tc.decisionErr }
+			}
+			cfg := &Config{Logger: defaultTestLogger, certCache: &Cache{}, OnDemand: od}
+			_, err := cfg.GetCertificate(&tls.ClientHelloInfo{ServerName: tc.subject})
+			for _, target := range []error{ErrCertNotAvailable, ErrCertDenied, ErrInvalidSubject, unavailable} {
+				if errors.Is(err, target) != (target == tc.want) {
+					t.Errorf("got %v, expected only %v to match, checking %v", err, tc.want, target)
+				}
+			}
+		})
+	}
+}
+
+func TestHandshakeCertificateTimeouts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const name = "timeout.example.com"
+		hello := &tls.ClientHelloInfo{ServerName: name}
+		cfg := &Config{Logger: defaultTestLogger, certCache: &Cache{}}
+		ctx := t.Context()
+
+		// Simulate in-flight operations that never finish.
+		certLoadWaitChansMu.Lock()
+		certLoadWaitChans[name] = &certLoadWaiter{done: make(chan struct{})}
+		certLoadWaitChansMu.Unlock()
+		obtainCertWaitChansMu.Lock()
+		obtainCertWaitChans[name] = make(chan struct{})
+		obtainCertWaitChansMu.Unlock()
+		defer func() {
+			certLoadWaitChansMu.Lock()
+			delete(certLoadWaitChans, name)
+			certLoadWaitChansMu.Unlock()
+			obtainCertWaitChansMu.Lock()
+			delete(obtainCertWaitChans, name)
+			obtainCertWaitChansMu.Unlock()
+		}()
+
+		if _, err := cfg.getCertDuringHandshake(ctx, hello, true); !errors.Is(err, ErrCertTimeout) {
+			t.Errorf("load: got %v, want ErrCertTimeout", err)
+		}
+		if _, err := cfg.obtainOnDemandCertificate(ctx, hello); !errors.Is(err, ErrCertTimeout) {
+			t.Errorf("obtain: got %v, want ErrCertTimeout", err)
+		}
+		if _, err := cfg.renewDynamicCertificate(ctx, hello, Certificate{}); !errors.Is(err, ErrCertTimeout) {
+			t.Errorf("renew: got %v, want ErrCertTimeout", err)
+		}
+	})
+}
+
+// delayedLoadStorage delays Load calls, simulating the slow storage
+// reads of a process that is still starting up.
+type delayedLoadStorage struct {
+	Storage
+	delay atomic.Int64 // nanoseconds
+}
+
+func (s *delayedLoadStorage) Load(ctx context.Context, key string) ([]byte, error) {
+	if d := time.Duration(s.delay.Load()); d > 0 {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.Storage.Load(ctx, key)
+}
+
+// failingLoadStorage delays Load calls by delay, then fails them with
+// err, simulating a storage backend whose reads fail at startup.
+type failingLoadStorage struct {
+	Storage
+	delay time.Duration
+	err   error
+}
+
+func (s *failingLoadStorage) Load(ctx context.Context, key string) ([]byte, error) {
+	if s.delay > 0 {
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, s.err
+}
+
+// managedLoadTestConfig returns a Config backed by storage, set up the
+// same way as in production at process startup: an ACME issuer, OCSP
+// stapling and ARI disabled, and an empty certificate cache.
+func managedLoadTestConfig(storage Storage) (*Config, *ACMEIssuer) {
+	am := &ACMEIssuer{CA: "https://example.com/acme/directory"}
+	cfg := &Config{
+		Issuers:    []Issuer{am},
+		Storage:    storage,
+		Logger:     defaultTestLogger,
+		DisableARI: true,
+		certCache: &Cache{
+			cache:      make(map[string]Certificate),
+			cacheIndex: make(map[string][]string),
+			logger:     defaultTestLogger,
+		},
+	}
+	cfg.OCSP.DisableStapling = true
+	return cfg, am
+}
+
+// TestGetCertificateWaitsForManagedLoad is a regression test for
+// https://github.com/caddyserver/caddy/issues/8431: a certificate that
+// is already in storage must be served to a handshake that arrives
+// while ManageAsync is still loading it in the background, as happens
+// at process startup; before the fix, such a handshake failed with
+// "no certificate available".
+func TestGetCertificateWaitsForManagedLoad(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name       string
+		managed    string // name passed to ManageAsync
+		serverName string // SNI sent by the client
+	}{
+		{name: "exact name", managed: "example.test", serverName: "example.test"},
+		{name: "wildcard", managed: "*.example.test", serverName: "s1.example.test"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage := &delayedLoadStorage{Storage: &FileStorage{Path: t.TempDir()}}
+			cfg, am := managedLoadTestConfig(storage)
+
+			// a previous run already issued and stored a valid cert
+			res := testIssuedCertResource(t, am, tc.managed, time.Now().Add(-time.Hour))
+			if err := cfg.saveCertResource(ctx, am, res); err != nil {
+				t.Fatalf("storing cert resource: %v", err)
+			}
+
+			// storage reads become slow: the startup window
+			const delay = 250 * time.Millisecond
+			storage.delay.Store(int64(delay))
+
+			// background certificate management begins, as at process startup
+			if err := cfg.ManageAsync(ctx, []string{tc.managed}); err != nil {
+				t.Fatalf("ManageAsync: %v", err)
+			}
+
+			// a handshake arrives immediately, while the initial load
+			// is still in flight; it must wait for the load and then
+			// be served the certificate
+			hello := &tls.ClientHelloInfo{ServerName: tc.serverName, Conn: testConn{}}
+			start := time.Now()
+			cert, err := cfg.GetCertificate(hello)
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("expected handshake during initial managed load to succeed, got: %v", err)
+			}
+			if cert == nil || cert.Leaf == nil {
+				t.Fatalf("expected a certificate, got: %v", cert)
+			}
+			if elapsed < delay {
+				t.Errorf("expected handshake to wait for the managed load (at least %v), but it returned after %v", delay, elapsed)
+			}
+		})
+	}
+}
+
+// TestGetCertificateManagedLoadFailure verifies that a handshake whose
+// name's managed load fails does not hang: once the load is over, the
+// handshake falls through to the usual "no certificate available"
+// error, promptly.
+func TestGetCertificateManagedLoadFailure(t *testing.T) {
+	ctx := context.Background()
+	const domain = "example.test"
+
+	storage := &failingLoadStorage{
+		Storage: &FileStorage{Path: t.TempDir()},
+		delay:   300 * time.Millisecond,
+		err:     errors.New("simulated storage failure"),
+	}
+	cfg, _ := managedLoadTestConfig(storage)
+
+	if err := cfg.ManageAsync(ctx, []string{domain}); err != nil {
+		t.Fatalf("ManageAsync: %v", err)
+	}
+
+	hello := &tls.ClientHelloInfo{ServerName: domain, Conn: testConn{}}
+	start := time.Now()
+	_, err := cfg.GetCertificate(hello)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "no certificate available") {
+		t.Fatalf("expected 'no certificate available' error after failed managed load, got: %v", err)
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("handshake took %v after a failed managed load; it must not hang", elapsed)
+	}
+}
+
+// TestWaitForManagedLoad checks when handshakes that miss the cache wait for
+// certificates being loaded by ManageAsync, and that they don't wait longer
+// than necessary.
+func TestWaitForManagedLoad(t *testing.T) {
+	const name, wildcard = "s1.example.test", "*.example.test"
+	never := time.Duration(-1)
+
+	type load struct {
+		name     string
+		duration time.Duration
+		fail     bool // finishes without caching a certificate
+	}
+	for _, tc := range []struct {
+		desc        string
+		cached      string // certificate in the cache from the start
+		loads       []load
+		serverName  string
+		defaultName string
+		onDemand    bool
+		wait        time.Duration
+		expect      string // empty if no certificate is expected
+	}{
+		{desc: "nothing loading", serverName: name},
+		{desc: "unrelated load", serverName: name, loads: []load{{name: "other.test", duration: never}}},
+		{desc: "exact before wildcard", serverName: name, wait: time.Second, expect: name,
+			loads: []load{{name: name, duration: time.Second}, {name: wildcard, duration: never}}},
+		{desc: "wildcard before exact", serverName: name, wait: time.Second, expect: wildcard,
+			loads: []load{{name: name, duration: never}, {name: wildcard, duration: time.Second}}},
+		{desc: "exact fails before wildcard loads", serverName: name, wait: 2 * time.Second, expect: wildcard,
+			loads: []load{{name: name, duration: time.Second, fail: true}, {name: wildcard, duration: 2 * time.Second}}},
+		{desc: "all fail", serverName: name, wait: 2 * time.Second,
+			loads: []load{{name: name, duration: time.Second, fail: true}, {name: wildcard, duration: 2 * time.Second, fail: true}}},
+		{desc: "stuck", serverName: name, wait: managedLoadWaitTimeout,
+			loads: []load{{name: name, duration: never}}},
+		{desc: "stuck with another load of same name", serverName: name, wait: time.Second, expect: name,
+			loads: []load{{name: name, duration: never}, {name: name, duration: time.Second}}},
+		{desc: "fails before another load of same name", serverName: name, wait: 2 * time.Second, expect: name,
+			loads: []load{{name: name, duration: time.Second, fail: true}, {name: name, duration: 2 * time.Second}}},
+		{desc: "no SNI with default loading", defaultName: name, wait: time.Second, expect: name,
+			loads: []load{{name: name, duration: time.Second}}},
+		{desc: "no SNI with default cached", cached: name, defaultName: name, expect: name,
+			loads: []load{{name: name, duration: never}}},
+		{desc: "on-demand doesn't wait", serverName: name, onDemand: true,
+			loads: []load{{name: wildcard, duration: never}}},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg, issuer := managedLoadTestConfig(nil)
+				cfg.DefaultServerName = tc.defaultName
+				if tc.onDemand {
+					cfg.OnDemand = &OnDemandConfig{DecisionFunc: func(context.Context, string) error { return ErrCertDenied }}
+				}
+				makeCert := func(name string) Certificate {
+					res := testIssuedCertResource(t, issuer, name, time.Now().Add(-time.Hour))
+					cert, err := makeCertificate(res.CertificatePEM, res.PrivateKeyPEM)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return cert
+				}
+				if tc.cached != "" {
+					cfg.certCache.cacheCertificate(makeCert(tc.cached))
+				}
+				for _, l := range tc.loads {
+					end := cfg.certCache.beginManagedLoad(l.name)
+					if l.duration == never {
+						defer end()
+						continue
+					}
+					cert := makeCert(l.name)
+					time.AfterFunc(l.duration, func() {
+						if !l.fail {
+							cfg.certCache.cacheCertificate(cert)
+						}
+						end()
+					})
+				}
+
+				start := time.Now()
+				cert, err := cfg.GetCertificate(&tls.ClientHelloInfo{ServerName: tc.serverName, Conn: testConn{}})
+				if elapsed := time.Since(start); elapsed != tc.wait {
+					t.Errorf("expected to wait %v, but waited %v", tc.wait, elapsed)
+				}
+				if tc.expect == "" {
+					if err == nil {
+						t.Error("expected an error")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if actual := cert.Leaf.DNSNames[0]; actual != tc.expect {
+					t.Errorf("expected certificate for %s, got %s", tc.expect, actual)
+				}
+			})
+		})
+	}
+}
+
+func TestWaitForManagedLoadCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, _ := managedLoadTestConfig(nil)
+		end := cfg.certCache.beginManagedLoad("example.test")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		start := time.Now()
+		_, err := cfg.getCertDuringHandshake(ctx, &tls.ClientHelloInfo{ServerName: "example.test", Conn: testConn{}}, true)
+		if err == nil {
+			t.Error("expected an error")
+		}
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Errorf("expected to stop waiting when context is done, but waited %v", elapsed)
+		}
+		end()
+		if len(cfg.certCache.managedLoads) != 0 {
+			t.Error("finished load was not removed")
+		}
+	})
 }

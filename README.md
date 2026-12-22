@@ -63,6 +63,9 @@ CertMagic - Automatic HTTPS using Let's Encrypt
 		- [Starting a TLS listener](#starting-a-tls-listener)
 		- [Getting a tls.Config](#getting-a-tlsconfig)
 		- [Advanced use](#advanced-use)
+		- [Choosing an issuer during a TLS handshake](#choosing-an-issuer-during-a-tls-handshake)
+			- [Different issuers for DNS names and IP addresses](#different-issuers-for-dns-names-and-ip-addresses)
+		- [Staggering key rotation](#staggering-key-rotation)
 	- [Wildcard Certificates](#wildcard-certificates)
 	- [Behind a load balancer (or in a cluster)](#behind-a-load-balancer-or-in-a-cluster)
 - [The ACME Challenges](#the-acme-challenges)
@@ -171,7 +174,9 @@ The high-level functions in this package (`HTTPS()`, `Listen()`, `ManageSync()`,
 
 #### Providing an email address
 
-Although not strictly required, this is highly recommended best practice. It allows you to receive expiration emails if your certificates are expiring for some reason, and also allows the CA's engineers to potentially get in touch with you if something is wrong. I recommend setting `certmagic.DefaultACME.Email` or always setting the `Email` field of a new `Config` struct.
+Set `certmagic.DefaultACME.Email` before creating issuers, or set `Email` on an individual `certmagic.ACMEIssuer`. If you use different contacts for different customers, specify the address on each issuer.
+
+An empty `Email` lets CertMagic choose an address. It checks the package default, an address previously discovered in this process, and finally the most recent account in storage for that CA. Leaving the field empty does not clear a stored account contact.
 
 
 #### Rate limiting
@@ -266,8 +271,8 @@ cache = certmagic.NewCache(certmagic.CacheOptions{
 			// ...
 		}), nil
 	},
-	...
 })
+defer cache.Stop()
 
 magic := certmagic.New(cache, certmagic.Config{
 	// any customizations you need go here
@@ -310,7 +315,100 @@ myTLSConfig.NextProtos = append(myTLSConfig.NextProtos, acmez.ACMETLS1Protocol)
 httpMux = myACME.HTTPChallengeHandler(httpMux)
 ```
 
-Great! This example grants you much more flexibility for advanced programs. However, _the vast majority of you will only use the high-level functions described earlier_, especially since you can still customize them by setting the package-level `Default` config.
+
+#### Choosing an issuer during a TLS handshake
+
+Create one `certmagic.Config` per issuance policy. A policy can serve many names, including names added after startup. For example, a tunnel service might manage its own domain and wildcard at startup, then issue certificates on demand for verified customer domains.
+
+Use the same routing rule in two places.
+
+- During a handshake, the TLS server calls `GetCertificate`. Select the config that should handle the requested name, even if the cache is empty.
+- During maintenance, the shared cache calls `GetConfigForCert` for an existing certificate. Return the config responsible for that certificate.
+
+The example assumes the package defaults are unchanged. Supply persistent `storage`, an ACME issuer template `dns` with a DNS-01 solver for the service zone, and a `customer` issuer template configured for the challenges your customers can complete. The `allowCustomer` function must return nil only for domains your application has authorized. Keep the cache running for the lifetime of the server.
+
+```go
+const service = "tunnel.example.com"
+const wildcard = "*.tunnel.example.com"
+
+var managed, onDemand *certmagic.Config
+choose := func(name string) *certmagic.Config {
+	if strings.EqualFold(name, service) || certmagic.MatchWildcard(name, wildcard) {
+		return managed
+	}
+	return onDemand
+}
+
+cache := certmagic.NewCache(certmagic.CacheOptions{
+	GetConfigForCert: func(cert certmagic.Certificate) (*certmagic.Config, error) {
+		if len(cert.Names) == 0 {
+			return nil, errors.New("certificate has no names")
+		}
+		return choose(cert.Names[0]), nil
+	},
+})
+defer cache.Stop()
+
+managed = certmagic.New(cache, certmagic.Config{Storage: storage})
+managed.Issuers = []certmagic.Issuer{certmagic.NewACMEIssuer(managed, dns)}
+onDemand = certmagic.New(cache, certmagic.Config{
+	Storage:  storage,
+	OnDemand: &certmagic.OnDemandConfig{DecisionFunc: allowCustomer},
+})
+onDemand.Issuers = []certmagic.Issuer{certmagic.NewACMEIssuer(onDemand, customer)}
+
+if err := managed.ManageAsync(ctx, []string{service, wildcard}); err != nil {
+	return err
+}
+
+tlsConfig := managed.TLSConfig()
+tlsConfig.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if hello.ServerName == "" {
+		return nil, errors.New("this service requires SNI")
+	}
+	return choose(hello.ServerName).GetCertificate(hello)
+}
+```
+
+Use `tlsConfig` on the listener and add your application's ALPN protocols to `NextProtos`. For HTTP-01, route challenge requests to the corresponding issuer's HTTP challenge handler. Setting `DNS01Solver` on an ACME issuer makes it use DNS-01 exclusively. Both configs can use the same DNS provider if it can update the required challenge records.
+
+To add a customer domain, update the data consulted by `allowCustomer`. If you know the name at enrollment and want issuance to start immediately, you can instead call `ManageAsync` on a config with on-demand TLS disabled.
+
+A shared cache can serve a matching certificate that another config loaded. A cache hit can bypass `DecisionFunc`, so enforce application access separately. Use separate caches if certificates must be isolated by policy.
+
+##### Different issuers for DNS names and IP addresses
+
+Both configs can enable on-demand TLS. Give each its own issuer list and permission check, then route by `certmagic.SubjectIsIP(name)` instead of matching the service zone. You can use different issuer types for each list.
+
+Clients connecting by IP often omit SNI. Replace the empty-SNI rejection above with an explicit policy for the listener. If the connection's local address represents the intended certificate IP, route an empty SNI to the IP config with `DefaultServerName` unset. CertMagic can then use the local IP. Behind a proxy or NAT, that address may be private or unrelated to the public endpoint. Only authorize IPs your application is configured to serve.
+
+
+#### Staggering key rotation
+
+To migrate P-256 certificates to P-384 over three days, choose a fixed UTC start in the future and use the same value across the cluster. Hashing each public key gives it a stable offset across checks and restarts.
+
+Set these defaults before creating any configs. If you use separate configs, apply the policy to the one returned by `GetConfigForCert` as well as the one used for handshakes.
+
+```go
+start := time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC) // replace with your rollout date
+const rollout = 3 * 24 * time.Hour
+
+certmagic.Default.KeySource = certmagic.StandardKeyGenerator{KeyType: certmagic.P384}
+certmagic.Default.ReusePrivateKeys = false
+certmagic.Default.RenewAt = func(leaf *x509.Certificate) time.Time {
+	key, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+	if !ok || key.Curve != elliptic.P256() {
+		return time.Time{}
+	}
+	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	offset := binary.BigEndian.Uint64(sum[:8]) % uint64(rollout)
+	return start.Add(time.Duration(offset))
+}
+```
+
+This example uses `crypto/ecdsa`, `crypto/elliptic`, `crypto/sha256`, `crypto/x509`, `encoding/binary`, and `time`. Leave key reuse disabled on each config so renewal generates a new key. The P-384 replacement no longer matches the policy.
+
+CertMagic checks the schedule during regular maintenance or, for on-demand certificates, when a client connects. Idle names may rotate later. ARI and expiration can still trigger earlier renewal. The spread is approximate. A start more than three days in the past makes all remaining P-256 certificates eligible immediately.
 
 
 ### Wildcard certificates
@@ -460,11 +558,23 @@ The [pkg.go.dev](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#OnD
 
 CertMagic relies on storage to store certificates and other TLS assets (OCSP staple cache, coordinating locks, etc). Persistent storage is a requirement when using CertMagic: ephemeral storage will likely lead to rate limiting on the CA-side as CertMagic will always have to get new certificates.
 
-By default, CertMagic stores assets on the local file system in `$HOME/.local/share/certmagic` (and honors `$XDG_DATA_HOME` if set). CertMagic will create the directory if it does not exist. If writes are denied, things will not be happy, so make sure CertMagic can write to it!
+By default, CertMagic stores assets in `$HOME/.local/share/certmagic` on Unix-like systems and `%APPDATA%\certmagic` on Windows. Setting `XDG_DATA_HOME` overrides either default and selects the `certmagic` subdirectory there. CertMagic creates the directory as needed, so make sure it can write there.
+
+On Windows, existing installations keep using `.local\share\certmagic` under the user's home directory, even if both locations exist. CertMagic also uses this location if `APPDATA` is missing or relative. To migrate, stop all instances sharing the store, move the entire `certmagic` directory to `%APPDATA%\certmagic`, then restart them. If the destination already exists, check its contents before moving anything. Applications that configure their own storage, including Caddy, are unaffected.
 
 The notion of a "cluster" or "fleet" of instances that may be serving the same site and sharing certificates, etc, is tied to storage. Simply, any instances that use the same storage facilities are considered part of the cluster. So if you deploy 100 instances of CertMagic behind a load balancer, they are all part of the same cluster if they share the same storage configuration. Sharing storage could be mounting a shared folder, or implementing some other distributed storage system such as a database server or KV store.
 
 The easiest way to change the storage being used is to set `certmagic.Default.Storage` to a value that satisfies the [Storage interface](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#Storage). Keep in mind that a valid `Storage` must be able to implement some operations atomically in order to provide locking and synchronization.
+
+To test a storage backend, import `github.com/caddyserver/certmagic/storagetest` in a `_test.go` file. Supply a fresh, isolated backend for each subtest. The suite writes and deletes keys and acquires locks, so use disposable test storage. For example, CertMagic tests its file backend like this.
+
+```go
+func TestFileStorage(t *testing.T) {
+	storagetest.TestStorage(t, func(t *testing.T) certmagic.Storage {
+		return &certmagic.FileStorage{Path: t.TempDir()}
+	})
+}
+```
 
 If you write a Storage implementation, please add it to the [project wiki](https://github.com/caddyserver/certmagic/wiki/Storage-Implementations) so people can find it!
 
@@ -490,9 +600,71 @@ Use either `AccountKey` or `AccountKeyPEM`. ECDSA signers must return ASN.1 DER 
 
 All of the certificates in use are de-duplicated and cached in memory for optimal performance at handshake-time. This cache must be backed by persistent storage as described above.
 
-Most applications will not need to interact with certificate caches directly. Usually, the closest you will come is to set the package-wide `certmagic.Default.Storage` variable (before attempting to create any Configs) which defines how the cache is persisted. However, if your use case requires using different storage facilities for different Configs (that's highly unlikely and NOT recommended! Even Caddy doesn't get that crazy), you will need to call `certmagic.NewCache()` and pass in the storage you want to use, then get new `Config` structs with `certmagic.NewWithCache()` and pass in the cache.
+All configs created by `certmagic.NewDefault()` share a private cache. For direct access to cache operations such as `RemoveManaged`, create your own cache up front and keep a reference to it. Set persistent storage on the config or through `certmagic.Default.Storage`.
 
-Again, if you're needing to do this, you've probably over-complicated your application design.
+For an application with a single configuration, the maintenance callback can return the same config used to serve certificates.
+
+```go
+var cfg *certmagic.Config
+cache := certmagic.NewCache(certmagic.CacheOptions{
+	GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) {
+		return cfg, nil
+	},
+})
+defer cache.Stop() // when the application shuts down
+cfg = certmagic.New(cache, certmagic.Config{})
+
+// Use cfg to manage certificates and serve TLS.
+
+// Later, when a domain is removed from the application:
+cache.RemoveManaged([]certmagic.SubjectIssuer{{Subject: "old.example.com"}})
+```
+
+`RemoveManaged` removes matching managed certificates from memory and stops their maintenance in this cache. It leaves the stored assets intact and does not revoke the certificates. If you use on-demand TLS, update your permission policy first so a later handshake cannot load or obtain a certificate for the removed domain.
+
+## Logging conventions
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `identifier` | String | The individual name being requested, authorized, obtained or renewed. |
+| `identifiers` | Array of strings | The names associated with a certificate, CSR or order, even when there is only one. |
+| `subjects` | Array of strings | Names covered by the certificate being selected, cached or inspected. |
+| `challenge_type` | String | The validation challenge type, such as `http-01` or `tls-alpn-01`. |
+| `server_name` | String | Server name from the TLS handshake or the name used for an on-demand operation. |
+| `remote` | String | Network address of the connecting peer. |
+| `issuer_key` | String | CertMagic’s identifier for the configured issuer. |
+| `ca` | String | ACME CA directory URL. |
+| `managed` | Boolean | Whether CertMagic manages renewal of this certificate. |
+| `hash` | String | Hash of the full certificate chain used to identify a cache entry. |
+| `expiration` | Timestamp | When CertMagic considers the certificate expired. |
+| `not_after` | Timestamp | The certificate’s inclusive X.509 validity end time. |
+| `remaining` | Duration | Time until expiration, negative for expired certificates. |
+| `distributed` | Boolean | Whether challenge data came from shared storage. |
+| `lock_key` | String | Name of the storage lock used to coordinate an operation. |
+| `ocsp_next_update` | Timestamp | OCSP response’s `NextUpdate` time. |
+| `ari_retry_after` | Timestamp | When to check ACME Renewal Information (ARI) again, if specified by the CA. |
+
+For example, a certificate selection log can show `"identifier": "www.example.com"` and `"subjects": ["*.example.com"]` together. To find most individual and resource-level operations for a name, check whether `identifier` equals the name or `identifiers` contains it. A few messages use other fields, like `subject`, `domain` or `host`.
+
+### Updating log queries
+
+Update filters and dashboards that use the previous field names. These changes apply only to structured logs. Event payloads are unchanged.
+
+| Previous log field | New log field |
+| --- | --- |
+| `challenge` | `challenge_type` |
+| `issuer` | `issuer_key` |
+| `remote_addr` | `remote` |
+| `sni` | `server_name` |
+| `cert_hash` | `hash` |
+| `lockKey` | `lock_key` |
+| `sans`, `names` | `subjects` |
+| `cert_expiry` (ARI), `not_after` (on-demand renewal failure) | `expiration` |
+| `next_update` (OCSP) | `ocsp_next_update` |
+| `next_update` (ARI), `next_ari_update`, `next_refresh` | `ari_retry_after` |
+| `renewal_time` (ARI) | `selected_time` |
+
+Raw X.509 `not_after` fields keep their name. In ARI logs, `expiration` replaces `cert_expiry` and reports the first second after the inclusive X.509 `NotAfter` timestamp.
 
 ## Events
 
@@ -562,6 +734,8 @@ Yes, just call the relevant method on the `Config` to add your own certificate t
 - [`CacheUnmanagedCertificatePEMBytes()`](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#Config.CacheUnmanagedCertificatePEMBytes)
 - [`CacheUnmanagedCertificatePEMFile()`](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#Config.CacheUnmanagedCertificatePEMFile)
 - [`CacheUnmanagedTLSCertificate()`](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#Config.CacheUnmanagedTLSCertificate)
+
+For PEM input, put the leaf certificate first, followed by its intermediates in chain order. Supply the matching private key separately and check the error returned by the cache method. To see which chain a client actually receives, run `openssl s_client -connect example.com:443 -servername example.com -showcerts` with your hostname. If multiple certificates cover that name, compare the served leaf with the one you loaded.
 
 Keep in mind that unmanaged certificates are (obviously) not renewed for you, so you'll have to replace them when you do. However, OCSP stapling is performed even for unmanaged certificates that qualify.
 

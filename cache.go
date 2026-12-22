@@ -57,8 +57,22 @@ type Cache struct {
 	// cacheIndex is a map of SAN to cache key (cert hash)
 	cacheIndex map[string][]string
 
-	// Protects the cache and cacheIndex maps
+	// Writers maintain the minimum under mu. Readers also take expiryMu
+	// so only one rebuilds it while other cache lookups can proceed.
+	earliest    time.Time
+	expiryDirty bool
+	expiryMu    sync.Mutex
+
+	// Protects the cache, cacheIndex and expiration state
 	mu sync.RWMutex
+
+	// Names whose certificates ManageAsync is loading right now;
+	// see waitForManagedLoad. Allocated when first needed.
+	managedLoads   map[string]*managedLoad
+	managedLoadsMu sync.Mutex
+
+	// Manual renewals in progress, keyed by exact subject and protected by mu.
+	renewals map[string]*managedRenewal
 
 	// Close this channel to cancel asset maintenance
 	stopChan chan struct{}
@@ -262,6 +276,9 @@ func (certCache *Cache) unsyncedCacheCertificate(cert Certificate) {
 
 	// store the certificate
 	certCache.cache[cert.hash] = cert
+	if !certCache.expiryDirty {
+		certCache.trackExpiration(cert)
+	}
 
 	// update the index so we can access it by name
 	for _, name := range cert.Names {
@@ -302,6 +319,9 @@ func (certCache *Cache) removeCertificate(cert Certificate) {
 	}
 
 	// delete the actual cert from the cache
+	if old := certCache.cache[cert.hash]; old.managed && old.Leaf != nil && expiresAt(old.Leaf).Equal(certCache.earliest) {
+		certCache.expiryDirty = true
+	}
 	delete(certCache.cache, cert.hash)
 
 	certCache.optionsMu.RLock()
@@ -402,6 +422,39 @@ func (certCache *Cache) AllMatchingCertificates(name string) []Certificate {
 // SubjectIssuer pairs a subject name with an issuer ID/key.
 type SubjectIssuer struct {
 	Subject, IssuerKey string
+}
+
+// EarliestManagedExpiration returns the earliest expiration among cached
+// managed certificates with a parsed leaf, including certificates that have
+// already expired. If there are none, it returns the zero time and false.
+//
+// Removing the earliest certificate defers a scan until the next call,
+// so a batch of removals only needs one scan under a read lock.
+func (certCache *Cache) EarliestManagedExpiration() (time.Time, bool) {
+	certCache.mu.RLock()
+	defer certCache.mu.RUnlock()
+	certCache.expiryMu.Lock()
+	defer certCache.expiryMu.Unlock()
+
+	if certCache.expiryDirty {
+		certCache.earliest = time.Time{}
+		for _, cert := range certCache.cache {
+			certCache.trackExpiration(cert)
+		}
+		certCache.expiryDirty = false
+	}
+	return certCache.earliest, !certCache.earliest.IsZero()
+}
+
+// trackExpiration requires either the cache write lock or both the cache
+// read lock and expiryMu.
+func (certCache *Cache) trackExpiration(cert Certificate) {
+	if !cert.managed || cert.Leaf == nil {
+		return
+	}
+	if expires := expiresAt(cert.Leaf); certCache.earliest.IsZero() || expires.Before(certCache.earliest) {
+		certCache.earliest = expires
+	}
 }
 
 // RemoveManaged removes managed certificates for the given subjects from the cache.

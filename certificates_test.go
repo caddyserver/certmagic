@@ -17,6 +17,8 @@ package certmagic
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"math/big"
 	"reflect"
 	"sync"
 	"testing"
@@ -349,6 +351,62 @@ func TestMatchWildcard(t *testing.T) {
 		if actual != test.expect {
 			t.Errorf("Test %d: Expected MatchWildcard(%s, %s)=%v, but got %v",
 				i, test.subject, test.wildcard, test.expect, actual)
+		}
+	}
+}
+
+// Regression test for #356. The issuer sets a descriptive CommonName that
+// has no relation to the name under which the certificate was saved.
+func TestReloadManagedCertificateIgnoresCommonName(t *testing.T) {
+	const domain = "example.com"
+	cfg, issuer, _, _ := testLocalCacheConfig(t)
+	cfg.OCSP.DisableStapling = true
+	ctx := t.Context()
+	now := time.Now()
+	res := testCertResource(issuer, domain)
+	_, key, pem := mustIssueTestCertificate(t, &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "Some Certificate"},
+		DNSNames:     []string{domain},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+	}, nil, nil)
+	res.CertificatePEM = pem
+	var err error
+	res.PrivateKeyPEM, err = PEMEncodePrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.saveCertResource(ctx, issuer, res); err != nil {
+		t.Fatal(err)
+	}
+	old, err := cfg.CacheManagedCertificate(ctx, domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(old.Names, []string{domain}) {
+		t.Errorf("cached names = %v, want only %s", old.Names, domain)
+	}
+
+	renewed := testIssuedCertResource(t, issuer, domain, now)
+	if err := cfg.saveCertResource(ctx, issuer, renewed); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := cfg.reloadManagedCertificate(ctx, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.hash == old.hash {
+		t.Fatal("reload returned the old certificate")
+	}
+}
+
+func TestFillCertFromLeafRequiresSAN(t *testing.T) {
+	for _, cn := range []string{"", "example.com"} {
+		leaf := &x509.Certificate{Subject: pkix.Name{CommonName: cn}}
+		cert := tls.Certificate{Certificate: [][]byte{{1}}, Leaf: leaf}
+		if err := fillCertFromLeaf(new(Certificate), cert); err == nil {
+			t.Errorf("accepted certificate without SANs (CommonName %q)", cn)
 		}
 	}
 }

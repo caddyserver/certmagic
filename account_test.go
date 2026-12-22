@@ -521,3 +521,65 @@ func TestGetEmailFromRecent(t *testing.T) {
 // agreementTestURL is set during tests to skip requiring
 // setting up an entire ACME CA endpoint.
 var agreementTestURL string
+
+// accountSaveStorage lets a lookup run between the two writes in saveAccount.
+type accountSaveStorage struct {
+	Storage
+	key       string
+	beforeKey func()
+}
+
+func (s accountSaveStorage) Store(ctx context.Context, key string, value []byte) error {
+	if key == s.key {
+		s.beforeKey()
+	}
+	return s.Storage.Store(ctx, key, value)
+}
+
+func TestGetEmailFromRecentIgnoresPartiallySavedAccount(t *testing.T) {
+	for _, tc := range []struct{ name, email string }{
+		{"no contact", ""},
+		{"explicit contact", "ops+acme@example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			oldDefault, oldDiscovered := DefaultACME.Email, discoveredEmail
+			DefaultACME.Email, discoveredEmail = "", ""
+			t.Cleanup(func() { DefaultACME.Email, discoveredEmail = oldDefault, oldDiscovered })
+
+			base := &FileStorage{Path: t.TempDir()}
+			am := &ACMEIssuer{CA: dummyCA, Logger: zap.NewNop(), mu: new(sync.Mutex)}
+			am.config = &Config{Storage: base}
+			account, err := am.newAccount(tc.email)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checked := false
+			am.config.Storage = accountSaveStorage{
+				Storage: base,
+				key:     am.storageKeyUserPrivateKey(am.CA, tc.email),
+				beforeKey: func() {
+					if !base.Exists(ctx, am.storageKeyUserReg(am.CA, tc.email)) {
+						t.Fatal("registration not written before key")
+					}
+					checked = true
+					if err := am.setEmail(ctx, false); err != nil {
+						t.Fatal(err)
+					}
+					if email := am.getEmail(); email != "" || discoveredEmail != "" {
+						t.Errorf("incomplete account supplied email %q, cached %q", email, discoveredEmail)
+					}
+				},
+			}
+			if err := am.saveAccount(ctx, am.CA, account); err != nil {
+				t.Fatal(err)
+			}
+			if !checked {
+				t.Fatal("lookup did not run during save")
+			}
+			if email, ok := am.mostRecentAccountEmail(ctx, am.CA); !ok || email != tc.email {
+				t.Fatalf("completed account: got (%q, %v), want (%q, true)", email, ok, tc.email)
+			}
+		})
+	}
+}

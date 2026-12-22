@@ -220,36 +220,30 @@ func (iss *ACMEIssuer) newACMEClient(useTestCA bool) (*acmez.Client, error) {
 	// exclusive of other ones because it is usually only used
 	// in situations where the default challenges would fail)
 	if iss.DNS01Solver == nil {
-		// enable HTTP-01 challenge
 		if !iss.DisableHTTPChallenge {
-			var solver acmez.Solver = &httpSolver{
+			client.ChallengeSolvers[acme.ChallengeTypeHTTP01] = &httpSolver{
 				handler: iss.HTTPChallengeHandler(http.NewServeMux()),
 				address: net.JoinHostPort(iss.ListenHost, strconv.Itoa(iss.getHTTPPort())),
 			}
-			if !iss.DisableDistributedSolvers {
-				solver = distributedSolver{
-					storage:                iss.config.Storage,
-					storageKeyIssuerPrefix: iss.storageKeyCAPrefix(client.Directory),
-					solver:                 solver,
-				}
-			}
-			client.ChallengeSolvers[acme.ChallengeTypeHTTP01] = solver
 		}
-
-		// enable TLS-ALPN-01 challenge
 		if !iss.DisableTLSALPNChallenge {
-			var solver acmez.Solver = &tlsALPNSolver{
+			client.ChallengeSolvers[acme.ChallengeTypeTLSALPN01] = &tlsALPNSolver{
 				config:  iss.config,
 				address: net.JoinHostPort(iss.ListenHost, strconv.Itoa(iss.getTLSALPNPort())),
 			}
-			if !iss.DisableDistributedSolvers {
-				solver = distributedSolver{
+		}
+
+		if !iss.DisableDistributedSolvers {
+			// Peers look up challenges by the configured issuer key, even
+			// when a retry temporarily uses the staging directory (#411).
+			prefix := storageKeyACMECAPrefix(iss.IssuerKey())
+			for typ, solver := range client.ChallengeSolvers {
+				client.ChallengeSolvers[typ] = distributedSolver{
 					storage:                iss.config.Storage,
-					storageKeyIssuerPrefix: iss.storageKeyCAPrefix(client.Directory),
+					storageKeyIssuerPrefix: prefix,
 					solver:                 solver,
 				}
 			}
-			client.ChallengeSolvers[acme.ChallengeTypeTLSALPN01] = solver
 		}
 	} else {
 		// use DNS challenge exclusively
@@ -276,6 +270,18 @@ func (iss *ACMEIssuer) newACMEClient(useTestCA bool) (*acmez.Client, error) {
 	}
 
 	return client, nil
+}
+
+// GetDirectory returns the ACME directory of the CA (not of TestCA) without
+// creating an account. For example, applications can use it to show a link
+// to the CA's terms of service, which is Meta.TermsOfService if Meta is not
+// nil. The result may be cached and must not be modified.
+func (iss *ACMEIssuer) GetDirectory(ctx context.Context) (acme.Directory, error) {
+	client, err := iss.newBasicACMEClient()
+	if err != nil {
+		return acme.Directory{}, err
+	}
+	return client.GetDirectory(ctx)
 }
 
 // newBasicACMEClient sets up a basically-functional ACME client that is not capable

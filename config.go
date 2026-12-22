@@ -32,6 +32,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,6 +55,21 @@ type Config struct {
 	// lived certs, you may want to raise this to ~0.5.
 	// Ratio is remaining:total lifetime.
 	RenewalWindowRatio float64
+
+	// RenewAt optionally schedules early renewal for a leaf certificate.
+	// Return a stable absolute time, or the zero time for normal renewal.
+	// It only applies to certificates that became valid before that time,
+	// so a replacement doesn't have to be renewed again right away.
+	// Renewal is due on the first check at or after that time, or sooner
+	// if ARI or expiration requires it. On-demand checks run on handshakes.
+	//
+	// The callback must be fast, safe for concurrent use, and must not
+	// panic, modify the certificate or call back into the cache. It may run under
+	// a cache lock and again on the certificate read from storage. Ensure
+	// replacements no longer qualify, since CAs may backdate certificates.
+	// If nil, Default.RenewAt is used, so make sure that one also suits
+	// configs that have their own KeySource or ReusePrivateKeys.
+	RenewAt func(leaf *x509.Certificate) time.Time
 
 	// An optional event callback clients can set
 	// to subscribe to certain things happening
@@ -248,8 +264,8 @@ type Config struct {
 // by NewDefault() are based on the values of the fields of
 // Default at the time it is called.
 //
-// This is the only way to get a config that uses the
-// default certificate cache.
+// The default cache is private. To use [Cache.RemoveManaged],
+// create a cache with [NewCache] and pass it to [New].
 func NewDefault() *Config {
 	defaultCacheMu.Lock()
 	if defaultCache == nil {
@@ -325,6 +341,9 @@ func newWithCache(certCache *Cache, cfg Config) *Config {
 	}
 	if cfg.RenewalWindowRatio == 0 {
 		cfg.RenewalWindowRatio = Default.RenewalWindowRatio
+	}
+	if cfg.RenewAt == nil {
+		cfg.RenewAt = Default.RenewAt
 	}
 	if cfg.OnEvent == nil {
 		cfg.OnEvent = Default.OnEvent
@@ -464,7 +483,9 @@ func (cfg *Config) manageAll(ctx context.Context, domainNames []string, async bo
 		if async {
 			// don't block loading, since stapling OCSP uses the network and could block all other certs
 			// from being managed... (kind of tricky to make it truly async any lower-level than this)
+			endLoad := cfg.certCache.beginManagedLoad(domainName) // before returning, so handshakes know to wait
 			go func(subject string) {
+				defer endLoad()
 				err := cfg.manageOne(ctx, subject, async)
 				if err != nil {
 					cfg.Logger.Error("initiating certificate management",
@@ -596,7 +617,7 @@ func (cfg *Config) renewLockLease(ctx context.Context, storage Storage, lockKey 
 	}
 	leaseDuration = leaseDuration + DefaultACME.CertObtainTimeout
 	log := cfg.Logger.Named("renewLockLease")
-	log.Debug("renewing lock lease", zap.String("lockKey", lockKey), zap.Int("attempt", attempt))
+	log.Debug("renewing lock lease", zap.String("lock_key", lockKey), zap.Int("attempt", attempt))
 
 	err := l.RenewLockLease(ctx, lockKey, leaseDuration)
 	if err == nil {
@@ -662,6 +683,13 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 	}()
 	log.Info("lock acquired", zap.String("identifier", name))
 
+	return cfg.obtainCertWithLock(ctx, log, name, lockKey, !interactive, interactive)
+}
+
+// obtainCertWithLock obtains a certificate while the caller holds the
+// issuance lock. A renewal fallback must preserve the caller's retry policy.
+func (cfg *Config) obtainCertWithLock(ctx context.Context, log *zap.Logger, name, lockKey string, retry, interactive bool) error {
+	var err error
 	f := func(ctx context.Context) error {
 		// renew lease on the lock if the certificate store supports it
 		attempt, ok := ctx.Value(AttemptsCtxKey).(*int)
@@ -728,7 +756,7 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 			issuerKeys = append(issuerKeys, issuer.IssuerKey())
 
 			log.Debug(fmt.Sprintf("trying issuer %d/%d", i+1, len(cfg.Issuers)),
-				zap.String("issuer", issuer.IssuerKey()))
+				zap.String("issuer_key", issuer.IssuerKey()))
 
 			if prechecker, ok := issuer.(PreChecker); ok {
 				err = prechecker.PreCheck(ctx, []string{name}, interactive)
@@ -751,6 +779,9 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 
 			issuedCert, err = issuer.Issue(ctx, useCSR)
 			if err == nil {
+				err = validateIssuedCertificate(issuedCert, privKeyPEM, csr)
+			}
+			if err == nil {
 				issuerUsed = issuer
 				break
 			}
@@ -764,7 +795,7 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 			}
 			log.Error("could not get certificate from issuer",
 				zap.String("identifier", name),
-				zap.String("issuer", issuer.IssuerKey()),
+				zap.String("issuer_key", issuer.IssuerKey()),
 				zap.Error(errToLog))
 		}
 		if err != nil {
@@ -799,7 +830,7 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 
 		log.Info("certificate obtained successfully",
 			zap.String("identifier", name),
-			zap.String("issuer", issuerUsed.IssuerKey()))
+			zap.String("issuer_key", issuerUsed.IssuerKey()))
 
 		certKey := certRes.NamesKey()
 
@@ -820,10 +851,10 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 		return nil
 	}
 
-	if interactive {
-		err = f(ctx)
-	} else {
+	if retry {
 		err = doWithRetry(ctx, log, f)
+	} else {
+		err = f(ctx)
 	}
 
 	return err
@@ -919,24 +950,14 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 
 	name = cfg.transformSubject(ctx, log, name)
 
-	// If the certificate's resources are not in storage for any of the
-	// currently-configured issuers, there is nothing to renew: renewal reuses
-	// the stored certificate resource (to reuse the private key and to check
-	// whether renewal is still needed), so a missing resource can never be
-	// loaded and renewal would fail on every attempt until the certificate
-	// expires. This commonly happens when the issuer is changed (e.g. a
-	// different ACME CA) between config reloads while the previously-obtained
-	// certificate remains cached: the cached certificate belongs to an issuer
-	// that is no longer configured, so its resources live under a storage path
-	// that none of the current issuers will look at. In that case, obtain a
-	// fresh certificate from the currently-configured issuer(s) instead of
-	// retrying a renewal that can never succeed.
-	// See https://github.com/caddyserver/caddy/issues/6732
-	if !cfg.storageHasCertResourcesAnyIssuer(ctx, name) {
-		log.Info("certificate resources not found in storage for any configured issuer (issuer may have changed); obtaining a new certificate instead of renewing",
-			zap.String("identifier", name))
-		return cfg.obtainCert(ctx, name, interactive)
-	}
+	return cfg.renewStoredCert(ctx, name, force, retry, interactive, nil)
+}
+
+// renewStoredCert renews the certificate in storage. If it's missing, a new one
+// is obtained, unless it's a manual renewal, which requires an existing one. That
+// also replaces the cached certificate while the issuance lock is held.
+func (cfg *Config) renewStoredCert(ctx context.Context, name string, force, retry, interactive bool, live *managedRenewal) error {
+	log := cfg.Logger.Named("renew")
 
 	// ensure storage is writeable and readable
 	// TODO: this is not necessary every time; should only perform check once every so often for each storage, which may require some global state...
@@ -965,6 +986,7 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 	}()
 	log.Info("lock acquired", zap.String("identifier", name))
 
+	var missingInStorage bool
 	f := func(ctx context.Context) error {
 		// renew lease on the certificate store lock if the store implementation supports it;
 		// prevents the lock from being acquired by another process/instance while we're renewing
@@ -980,6 +1002,13 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 		// so read storage to see if another instance already renewed this
 		certRes, err := cfg.loadCertResourceAnyIssuer(ctx, name, cfg.groundTruthStorage())
 		if err != nil {
+			// Cleanup may have removed the assets, or the issuer may have
+			// changed (caddy#6732). Decide under the issuance lock so that
+			// a pre-lock existence check cannot race with cleanup.
+			if errors.Is(err, fs.ErrNotExist) {
+				missingInStorage = true
+				return ErrNoRetry{err}
+			}
 			return err
 		}
 
@@ -1071,6 +1100,9 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 
 			issuedCert, err = issuer.Issue(ctx, useCSR)
 			if err == nil {
+				err = validateIssuedCertificate(issuedCert, certRes.PrivateKeyPEM, csr)
+			}
+			if err == nil {
 				issuerUsed = issuer
 				break
 			}
@@ -1084,7 +1116,7 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 			}
 			log.Error("could not get certificate from issuer",
 				zap.String("identifier", name),
-				zap.String("issuer", issuer.IssuerKey()),
+				zap.String("issuer_key", issuer.IssuerKey()),
 				zap.Error(errToLog))
 		}
 		if err != nil {
@@ -1113,14 +1145,31 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 			IssuerData:     metaJSON,
 			issuerKey:      issuerKey,
 		}
+		if live != nil {
+			// Prepare the exact result before saving. A lookup by name after
+			// saving can select an older certificate from another issuer.
+			live.cert, err = cfg.managedCertificateFromResource(ctx, newCertRes)
+			if err != nil {
+				return err
+			}
+			if err := live.checkReplacement(name); err != nil {
+				return err
+			}
+		}
 		err = cfg.saveCertResource(ctx, issuerUsed, newCertRes)
 		if err != nil {
 			return fmt.Errorf("[%s] Renew: saving assets: %v", name, err)
 		}
 
+		if live != nil {
+			if err := live.install(name); err != nil {
+				return err
+			}
+		}
+
 		log.Info("certificate renewed successfully",
 			zap.String("identifier", name),
-			zap.String("issuer", issuerKey))
+			zap.String("issuer_key", issuerKey))
 
 		certKey := newCertRes.NamesKey()
 
@@ -1147,8 +1196,64 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 	} else {
 		err = f(ctx)
 	}
+	if missingInStorage && live == nil {
+		log.Info("certificate resources not found in storage while renewing (may have been cleaned up); obtaining a new certificate instead",
+			zap.String("identifier", name))
+		return cfg.obtainCertWithLock(ctx, cfg.Logger.Named("obtain"), name, lockKey, retry, interactive)
+	}
 
 	return err
+}
+
+// validateIssuedCertificate checks the response before committing to an issuer.
+// Use the original CSR for the requested SANs, even when an issuer like ZeroSSL
+// needs a different wire CSR. Trust roots are a matter for the relying client.
+func validateIssuedCertificate(issued *IssuedCertificate, keyPEM []byte, csr *x509.CertificateRequest) error {
+	if issued == nil {
+		return errors.New("issuer returned no certificate")
+	}
+	pair, err := tls.X509KeyPair(issued.Certificate, keyPEM)
+	if err != nil {
+		return fmt.Errorf("invalid issued certificate or key pair: %v", err)
+	}
+	leaf := pair.Leaf
+	if leaf == nil { // when using GODEBUG=x509keypairleaf=0
+		leaf, err = x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return fmt.Errorf("parsing issued certificate: %v", err)
+		}
+	}
+	// X509KeyPair only checks the leaf. Make sure the rest of the chain isn't
+	// garbage, but don't be strict about it: we only pass it on to clients,
+	// and Go refuses to parse some certificates that they do accept, such as
+	// private CAs with negative serial numbers.
+	for i, der := range pair.Certificate[1:] {
+		var cert struct{ TBS, SignatureAlgorithm, Signature asn1.RawValue }
+		if rest, err := asn1.Unmarshal(der, &cert); err != nil || len(rest) > 0 {
+			return fmt.Errorf("malformed issued certificate at chain index %d: %v", i+1, err)
+		}
+	}
+	for _, name := range csr.DNSNames {
+		if err := leaf.VerifyHostname(name); err != nil {
+			return fmt.Errorf("issued certificate does not cover requested DNS name: %v", err)
+		}
+	}
+	for _, ip := range csr.IPAddresses {
+		if err := leaf.VerifyHostname(ip.String()); err != nil {
+			return fmt.Errorf("issued certificate does not cover requested IP: %v", err)
+		}
+	}
+	for _, email := range csr.EmailAddresses {
+		if !slices.ContainsFunc(leaf.EmailAddresses, func(e string) bool { return strings.EqualFold(e, email) }) {
+			return fmt.Errorf("issued certificate does not cover email %q", email)
+		}
+	}
+	for _, uri := range csr.URIs {
+		if !slices.ContainsFunc(leaf.URIs, func(u *url.URL) bool { return u.String() == uri.String() }) {
+			return fmt.Errorf("issued certificate does not cover URI %q", uri)
+		}
+	}
+	return nil
 }
 
 // generateCSR generates a CSR for the given SANs. If useCN is true, CommonName will get the first SAN (TODO: this is only a temporary hack for ZeroSSL API support).

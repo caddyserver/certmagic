@@ -31,6 +31,23 @@ import (
 	"golang.org/x/net/idna"
 )
 
+var (
+	// ErrCertDenied indicates an explicit denial by the on-demand allowlist
+	// or a DecisionFunc that returns or wraps this error.
+	ErrCertDenied = errors.New("certificate denied")
+
+	// ErrInvalidSubject indicates that a handshake name failed IDNA conversion
+	// or did not pass SubjectQualifiesForCert.
+	ErrInvalidSubject = errors.New("subject name does not qualify for certificate")
+
+	// ErrCertNotAvailable indicates that no matching certificate is available.
+	ErrCertNotAvailable = errors.New("no certificate available")
+
+	// ErrCertTimeout indicates that a handshake timed out waiting for another
+	// goroutine to load, obtain, or renew a certificate.
+	ErrCertTimeout = errors.New("timed out waiting")
+)
+
 // GetCertificate gets a certificate to satisfy clientHello. In getting
 // the certificate, it abides the rules and settings defined in the Config
 // that matches clientHello.ServerName. It tries to get certificates in
@@ -80,14 +97,14 @@ func (cfg *Config) GetCertificateWithContext(ctx context.Context, clientHello *t
 		challengeCert, distributed, err := cfg.getTLSALPNChallengeCert(clientHello)
 		if err != nil {
 			cfg.Logger.Error("tls-alpn challenge",
-				zap.String("remote_addr", clientHello.Conn.RemoteAddr().String()),
+				zap.String("remote", clientHello.Conn.RemoteAddr().String()),
 				zap.String("server_name", clientHello.ServerName),
 				zap.Error(err))
 			return nil, err
 		}
 		cfg.Logger.Info("served key authentication certificate",
 			zap.String("server_name", clientHello.ServerName),
-			zap.String("challenge", "tls-alpn-01"),
+			zap.String("challenge_type", "tls-alpn-01"),
 			zap.String("remote", clientHello.Conn.RemoteAddr().String()),
 			zap.Bool("distributed", distributed))
 		return challengeCert, nil
@@ -151,6 +168,11 @@ func (cfg *Config) getCertificateFromCache(hello *tls.ClientHelloInfo) (cert Cer
 			candidate := strings.Join(labels, ".")
 			cert, matched = cfg.selectCert(hello, candidate)
 			if matched {
+				// An expired wildcard cannot be renewed using the exact SNI.
+				// Let on-demand TLS load or obtain a certificate for that name.
+				if cfg.OnDemand != nil && cert.managed && cert.Expired() {
+					return Certificate{}, false, false
+				}
 				return
 			}
 		}
@@ -242,7 +264,7 @@ func DefaultCertificateSelector(hello *tls.ClientHelloInfo, choices []Certificat
 		return choices[0], nil
 	}
 	if len(choices) == 0 {
-		return Certificate{}, fmt.Errorf("no certificates available")
+		return Certificate{}, ErrCertNotAvailable
 	}
 
 	// Slow path: There are choices, so we need to check each of them.
@@ -278,6 +300,11 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 
 	// First check our in-memory cache to see if we've already loaded it
 	cert, matched, defaulted := cfg.getCertificateFromCache(hello)
+	if !matched && cfg.OnDemand == nil {
+		// It might be loading from storage at this moment, like when the server just started.
+		// (With on-demand TLS we don't have to wait, because we can load it ourselves below.)
+		cert, matched, defaulted = cfg.waitForManagedLoad(ctx, hello)
+	}
 	if matched {
 		logger.Debug("matched certificate in cache",
 			zap.Strings("subjects", cert.Names),
@@ -310,7 +337,7 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 		timeout := time.NewTimer(2 * time.Minute)
 		select {
 		case <-timeout.C:
-			return Certificate{}, fmt.Errorf("timed out waiting to load certificate for %s", name)
+			return Certificate{}, fmt.Errorf("%w to load certificate for %s", ErrCertTimeout, name)
 		case <-ctx.Done():
 			timeout.Stop()
 			return Certificate{}, ctx.Err()
@@ -420,7 +447,38 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 		zap.Bool("load_or_obtain_if_necessary", loadOrObtainIfNecessary),
 		zap.Bool("on_demand", cfg.OnDemand != nil))
 
-	return Certificate{}, fmt.Errorf("no certificate available for '%s'", name)
+	return Certificate{}, fmt.Errorf("%w for '%s'", ErrCertNotAvailable, name)
+}
+
+// waitForManagedLoad checks the cache for a certificate for hello, but if there is no
+// match while ManageAsync is still loading a certificate for its name (or the wildcard
+// covering it), it waits for that before giving up. It returns the same values as
+// getCertificateFromCache.
+func (cfg *Config) waitForManagedLoad(ctx context.Context, hello *tls.ClientHelloInfo) (cert Certificate, matched, defaulted bool) {
+	name, err := cfg.getNameFromClientHello(hello)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, managedLoadWaitTimeout)
+	defer cancel()
+	for {
+		// get the channels before checking the cache, otherwise
+		// we could miss a load that finishes in between
+		exact, wildcard := cfg.certCache.managedLoadChans(name)
+		cert, matched, defaulted = cfg.getCertificateFromCache(hello)
+		if matched || (exact == nil && wildcard == nil) {
+			return
+		}
+		if defaulted && hello.ServerName == "" {
+			return // client didn't ask for a certain name, so there's nothing better to wait for
+		}
+		select {
+		case <-exact:
+		case <-wildcard:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // loadCertFromStorage loads the certificate for name from storage and maintains it
@@ -436,6 +494,11 @@ func (cfg *Config) loadCertFromStorage(ctx context.Context, logger *zap.Logger, 
 		labels := strings.Split(name, ".")
 		labels[0] = "*"
 		loadedCert, err = cfg.CacheManagedCertificate(ctx, strings.Join(labels, "."))
+		// As with a cached wildcard, skip maintenance for an expired
+		// wildcard and let on-demand TLS obtain the exact name.
+		if err == nil && cfg.OnDemand != nil && loadedCert.Expired() {
+			return Certificate{}, fmt.Errorf("wildcard certificate for %s has expired", name)
+		}
 	}
 	if err != nil {
 		return Certificate{}, fmt.Errorf("no matching certificate to load for %s: %w", name, err)
@@ -465,7 +528,7 @@ func (cfg *Config) optionalMaintenance(ctx context.Context, log *zap.Logger, cer
 
 	log.Error("renewing certificate on-demand failed",
 		zap.Strings("subjects", cert.Names),
-		zap.Time("not_after", expiresAt(cert.Leaf)),
+		zap.Time("expiration", expiresAt(cert.Leaf)),
 		zap.Error(err))
 
 	if cert.Expired() {
@@ -484,7 +547,7 @@ func (cfg *Config) checkIfCertShouldBeObtained(ctx context.Context, name string,
 		return fmt.Errorf("not configured for on-demand certificate issuance")
 	}
 	if !SubjectQualifiesForCert(name) {
-		return fmt.Errorf("subject name does not qualify for certificate: %s", name)
+		return fmt.Errorf("%w: %s", ErrInvalidSubject, name)
 	}
 	if cfg.OnDemand != nil {
 		if cfg.OnDemand.DecisionFunc != nil {
@@ -495,7 +558,7 @@ func (cfg *Config) checkIfCertShouldBeObtained(ctx context.Context, name string,
 		}
 		if len(cfg.OnDemand.hostAllowlist) > 0 {
 			if _, ok := cfg.OnDemand.hostAllowlist[name]; !ok {
-				return fmt.Errorf("certificate for '%s' is not managed", name)
+				return fmt.Errorf("%w: certificate for '%s' is not managed", ErrCertDenied, name)
 			}
 		}
 	}
@@ -530,7 +593,7 @@ func (cfg *Config) obtainOnDemandCertificate(ctx context.Context, hello *tls.Cli
 		timeout := time.NewTimer(2 * time.Minute)
 		select {
 		case <-timeout.C:
-			return Certificate{}, fmt.Errorf("timed out waiting to obtain certificate for %s", name)
+			return Certificate{}, fmt.Errorf("%w to obtain certificate for %s", ErrCertTimeout, name)
 		case <-wait:
 			timeout.Stop()
 		}
@@ -612,7 +675,7 @@ func (cfg *Config) handshakeMaintenance(ctx context.Context, hello *tls.ClientHe
 		logger.Debug("OCSP response needs refreshing",
 			zap.Int("ocsp_status", cert.ocsp.Status),
 			zap.Time("this_update", cert.ocsp.ThisUpdate),
-			zap.Time("next_update", cert.ocsp.NextUpdate))
+			zap.Time("ocsp_next_update", cert.ocsp.NextUpdate))
 
 		err := stapleOCSP(ctx, cfg.OCSP, cfg.cachedStorage(), &cert, nil)
 		if err != nil {
@@ -627,12 +690,16 @@ func (cfg *Config) handshakeMaintenance(ctx context.Context, hello *tls.ClientHe
 			logger.Debug("successfully stapled new OCSP response",
 				zap.Int("ocsp_status", cert.ocsp.Status),
 				zap.Time("this_update", cert.ocsp.ThisUpdate),
-				zap.Time("next_update", cert.ocsp.NextUpdate))
+				zap.Time("ocsp_next_update", cert.ocsp.NextUpdate))
 		}
 
-		// our copy of cert has the new OCSP staple, so replace it in the cache
+		// Only update the staple. The certificate may have left the cache during the fetch.
 		cfg.certCache.mu.Lock()
-		cfg.certCache.cache[cert.hash] = cert
+		if current, ok := cfg.certCache.cache[cert.hash]; ok {
+			current.ocsp = cert.ocsp
+			current.OCSPStaple = cert.OCSPStaple
+			cfg.certCache.cache[cert.hash] = current
+		}
 		cfg.certCache.mu.Unlock()
 	}
 
@@ -672,7 +739,7 @@ func (cfg *Config) handshakeMaintenance(ctx context.Context, hello *tls.ClientHe
 			zap.Int("ocsp_status", cert.ocsp.Status),
 			zap.Time("revoked_at", cert.ocsp.RevokedAt),
 			zap.Time("this_update", cert.ocsp.ThisUpdate),
-			zap.Time("next_update", cert.ocsp.NextUpdate))
+			zap.Time("ocsp_next_update", cert.ocsp.NextUpdate))
 		return cfg.renewDynamicCertificate(ctx, hello, cert)
 	}
 
@@ -712,7 +779,7 @@ func (cfg *Config) renewDynamicCertificate(ctx context.Context, hello *tls.Clien
 		// renewing it, so we might as well serve what we have without blocking, UNLESS
 		// we're forcing renewal, in which case the current certificate is not usable
 		if timeLeft > 0 && !revoked {
-			logger.Debug("certificate expires soon but is already being renewed; serving current certificate",
+			logger.Debug("certificate is already being renewed; serving current certificate",
 				zap.Strings("subjects", currentCert.Names),
 				zap.Duration("remaining", timeLeft))
 			return currentCert, nil
@@ -730,7 +797,7 @@ func (cfg *Config) renewDynamicCertificate(ctx context.Context, hello *tls.Clien
 		timeout := time.NewTimer(2 * time.Minute)
 		select {
 		case <-timeout.C:
-			return Certificate{}, fmt.Errorf("timed out waiting for certificate renewal of %s", name)
+			return Certificate{}, fmt.Errorf("%w for certificate renewal of %s", ErrCertTimeout, name)
 		case <-wait:
 			timeout.Stop()
 		}
@@ -834,7 +901,7 @@ func (cfg *Config) getCertFromAnyCertManager(ctx context.Context, hello *tls.Cli
 		upstreamCert, err = certManager.GetCertificate(ctx, hello)
 		if err != nil {
 			logger.Error("external certificate manager",
-				zap.String("sni", hello.ServerName),
+				zap.String("server_name", hello.ServerName),
 				zap.String("cert_manager", fmt.Sprintf("%T", certManager)),
 				zap.Int("cert_manager_idx", i),
 				zap.Error(err))
@@ -848,7 +915,7 @@ func (cfg *Config) getCertFromAnyCertManager(ctx context.Context, hello *tls.Cli
 		return Certificate{}, fmt.Errorf("external certificate manager indicated that it is unable to yield certificate: %v", err)
 	}
 	if upstreamCert == nil {
-		logger.Debug("all external certificate managers yielded no certificates and no errors", zap.String("sni", hello.ServerName))
+		logger.Debug("all external certificate managers yielded no certificates and no errors", zap.String("server_name", hello.ServerName))
 		return Certificate{}, nil
 	}
 
@@ -858,8 +925,8 @@ func (cfg *Config) getCertFromAnyCertManager(ctx context.Context, hello *tls.Cli
 	}
 
 	logger.Debug("using externally-managed certificate",
-		zap.String("sni", hello.ServerName),
-		zap.Strings("names", cert.Names),
+		zap.String("server_name", hello.ServerName),
+		zap.Strings("subjects", cert.Names),
 		zap.Time("expiration", expiresAt(cert.Leaf)))
 
 	return cert, nil
@@ -907,7 +974,7 @@ func (cfg *Config) getNameFromClientHello(hello *tls.ClientHelloInfo) (string, e
 	// should never be used in the ClientHello SNI anyway.
 	name, err := idna.Lookup.ToASCII(strings.TrimSpace(hello.ServerName))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrInvalidSubject, err)
 	}
 	if name != "" {
 		return name, nil
@@ -980,6 +1047,59 @@ var (
 	certLoadWaitChans   = make(map[string]*certLoadWaiter)
 	certLoadWaitChansMu sync.Mutex
 )
+
+// managedLoadWaitTimeout is how long a handshake waits
+// for ManageAsync to finish loading its certificate.
+const managedLoadWaitTimeout = 30 * time.Second
+
+// managedLoad is the state of a name's certificate being loaded by
+// ManageAsync, possibly by more than one call at the same time.
+type managedLoad struct {
+	count int           // how many loads are ongoing
+	done  chan struct{} // closed when any one of them finishes, successful or not
+}
+
+// beginManagedLoad registers that a certificate for name is being loaded.
+// The returned function must be called once when loading has finished.
+func (certCache *Cache) beginManagedLoad(name string) (end func()) {
+	certCache.managedLoadsMu.Lock()
+	defer certCache.managedLoadsMu.Unlock()
+	load := certCache.managedLoads[name]
+	if load == nil {
+		load = &managedLoad{done: make(chan struct{})}
+		if certCache.managedLoads == nil {
+			certCache.managedLoads = make(map[string]*managedLoad)
+		}
+		certCache.managedLoads[name] = load
+	}
+	load.count++
+	return func() {
+		certCache.managedLoadsMu.Lock()
+		defer certCache.managedLoadsMu.Unlock()
+		close(load.done)
+		load.done = make(chan struct{})
+		load.count--
+		if load.count == 0 {
+			delete(certCache.managedLoads, name)
+		}
+	}
+}
+
+// managedLoadChans returns channels that are closed when a load finishes for
+// name and for the wildcard covering it. A channel is nil if there is no load.
+func (certCache *Cache) managedLoadChans(name string) (exact, wildcard <-chan struct{}) {
+	certCache.managedLoadsMu.Lock()
+	defer certCache.managedLoadsMu.Unlock()
+	if load := certCache.managedLoads[name]; load != nil {
+		exact = load.done
+	}
+	if _, parent, ok := strings.Cut(name, "."); ok {
+		if load := certCache.managedLoads["*."+parent]; load != nil {
+			wildcard = load.done
+		}
+	}
+	return
+}
 
 type serializableClientHello struct {
 	CipherSuites      []uint16

@@ -102,7 +102,7 @@ func (s *FileStorage) Load(_ context.Context, key string) ([]byte, error) {
 	// i believe it's possible for the read call to error but still return bytes, in event of something like a shortread?
 	// therefore, i think it's appropriate to not return any bytes to avoid downstream users of the package erroniously believing that
 	// bytes read + error is a valid response (it should not be)
-	xs, err := os.ReadFile(s.Filename(key))
+	xs, err := atomicfile.ReadFile(s.Filename(key))
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +137,7 @@ func (s *FileStorage) List(ctx context.Context, prefix string, recursive bool) (
 		if err != nil {
 			return fmt.Errorf("%s: could not make path relative: %v", fpath, err)
 		}
-		keys = append(keys, path.Join(prefix, suffix))
+		keys = append(keys, path.Join(prefix, filepath.ToSlash(suffix)))
 
 		if !recursive && info.IsDir() {
 			return filepath.SkipDir
@@ -174,11 +174,6 @@ func (s *FileStorage) Filename(key string) string {
 func (s *FileStorage) obtainLock(ctx context.Context, name string, attempts int) (bool, error) {
 	filename := s.lockFilename(name)
 
-	// sometimes the lockfiles read as empty (size 0) - this is either a stale lock or it
-	// is currently being written; we can retry a few times in this case, as it has been
-	// shown to help (issue #232)
-	var emptyCount int
-
 	for {
 		// if attempts is negative then we should allow the loop
 		// to retry until the context is done, otherwise we decrement
@@ -202,36 +197,7 @@ func (s *FileStorage) obtainLock(ctx context.Context, name string, attempts int)
 			return false, fmt.Errorf("creating lock file: %v", err)
 		}
 
-		// lock file already exists
-
-		var meta lockMeta
-		f, err := os.Open(filename)
-		if err == nil {
-			err2 := json.NewDecoder(f).Decode(&meta)
-			f.Close()
-			if errors.Is(err2, io.EOF) {
-				emptyCount++
-				if emptyCount < 8 {
-					// wait for brief time and retry; could be that the file is in the process
-					// of being written or updated (which involves truncating) - see issue #232
-					select {
-					case <-time.After(250 * time.Millisecond):
-					case <-ctx.Done():
-						return false, ctx.Err()
-					}
-					continue
-				} else {
-					// lockfile is empty or truncated multiple times; I *think* we can assume
-					// the previous acquirer either crashed or had some sort of failure that
-					// caused them to be unable to fully acquire or retain the lock, therefore
-					// we should treat it as if the lockfile did not exist
-					defaultLogger.Sugar().Infof("[%s] %s: Empty lockfile (%v) - likely previous process crashed or storage medium failure; treating as stale", s, filename, err2)
-				}
-			} else if err2 != nil {
-				return false, fmt.Errorf("decoding lockfile contents: %w", err2)
-			}
-		}
-
+		meta, err := readLockMeta(filename)
 		switch {
 		case os.IsNotExist(err):
 			// must have just been removed; try again to create it
@@ -239,7 +205,7 @@ func (s *FileStorage) obtainLock(ctx context.Context, name string, attempts int)
 
 		case err != nil:
 			// unexpected error
-			return false, fmt.Errorf("accessing lock file: %v", err)
+			return false, fmt.Errorf("accessing lock file: %w", err)
 
 		case fileLockIsStale(meta):
 			// lock file is stale - delete it and try again to obtain lock
@@ -301,6 +267,34 @@ func (s *FileStorage) lockFilename(name string) string {
 
 func (s *FileStorage) lockDir() string {
 	return filepath.Join(s.Path, "locks")
+}
+
+// readLockMeta reads the lock timestamps without mistaking a filesystem
+// read error for a corrupt file.
+func readLockMeta(filename string) (lockMeta, error) {
+	f, err := os.Open(filename)
+	if err != nil {
+		return lockMeta{}, err
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, 2048))
+	if err != nil {
+		return lockMeta{}, err
+	}
+	var meta lockMeta
+	if err := json.Unmarshal(data, &meta); err == nil && (!meta.Created.IsZero() || !meta.Updated.IsZero()) {
+		return meta, nil
+	}
+
+	// Refresh truncates the file before rewriting it (#232). A partial
+	// write can be transient or survive a crash. Use the file's mtime
+	// for the usual stale check, ignoring any partially decoded fields.
+	info, err := f.Stat()
+	if err != nil {
+		return lockMeta{}, err
+	}
+	return lockMeta{Updated: info.ModTime()}, nil
 }
 
 func fileLockIsStale(meta lockMeta) bool {
@@ -450,11 +444,29 @@ func homeDir() string {
 }
 
 func dataDir() string {
-	baseDir := filepath.Join(homeDir(), ".local", "share")
 	if xdgData := os.Getenv("XDG_DATA_HOME"); xdgData != "" {
-		baseDir = xdgData
+		return filepath.Join(xdgData, "certmagic")
 	}
-	return filepath.Join(baseDir, "certmagic")
+	legacy := filepath.Join(homeDir(), ".local", "share", "certmagic")
+	if runtime.GOOS == "windows" {
+		return windowsDataDir(legacy)
+	}
+	return legacy
+}
+
+func windowsDataDir(legacy string) string {
+	appData := os.Getenv("APPDATA")
+	if !filepath.IsAbs(appData) {
+		return legacy
+	}
+	// Only switch defaults if the old path is definitely absent. An
+	// inaccessible store must not look like a fresh installation. Never
+	// move files here: this runs at package initialization, even for
+	// applications that supply their own storage.
+	if _, err := os.Lstat(legacy); !errors.Is(err, fs.ErrNotExist) {
+		return legacy
+	}
+	return filepath.Join(appData, "certmagic")
 }
 
 // lockMeta is written into a lock file.

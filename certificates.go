@@ -39,8 +39,8 @@ import (
 type Certificate struct {
 	tls.Certificate
 
-	// Names is the list of subject names this
-	// certificate is signed for.
+	// Names lists the subjects used for certificate lookup. By default,
+	// these come from the leaf certificate's SANs, excluding CommonName.
 	Names []string
 
 	// Optional; user-provided, and arbitrary.
@@ -74,13 +74,13 @@ func (cert Certificate) Empty() bool {
 // Hash returns a checksum of the certificate chain's DER-encoded bytes.
 func (cert Certificate) Hash() string { return cert.hash }
 
-// NeedsRenewal returns true if the certificate is expiring
-// soon (according to ARI and/or cfg) or has expired.
+// NeedsRenewal reports whether renewal is due according to ARI,
+// the certificate lifetime, or [Config.RenewAt].
 func (cert Certificate) NeedsRenewal(cfg *Config) bool {
 	return cfg.certNeedsRenewal(cert.Leaf, cert.ari, true)
 }
 
-// certNeedsRenewal consults ACME Renewal Info (ARI) and certificate expiration to determine
+// certNeedsRenewal consults ARI, expiration, and the configured schedule to determine
 // whether the leaf certificate needs to be renewed yet. If true is returned, the certificate
 // should be renewed as soon as possible. The reasoning for a true return value is logged
 // unless emitLogs is false; this can be useful to suppress noisy logs in the case where you
@@ -107,7 +107,7 @@ func (cfg *Config) certNeedsRenewal(leaf *x509.Certificate, ari acme.RenewalInfo
 			zap.Strings("subjects", leaf.DNSNames),
 			zap.Time("expiration", expiration),
 			zap.String("ari_cert_id", ari.UniqueIdentifier),
-			zap.Timep("next_ari_update", ari.RetryAfter),
+			zap.Timep("ari_retry_after", ari.RetryAfter),
 			zap.Duration("renew_check_interval", renewCheckInterval),
 			zap.Time("window_start", ari.SuggestedWindow.Start),
 			zap.Time("window_end", ari.SuggestedWindow.End))
@@ -173,7 +173,7 @@ func (cfg *Config) certNeedsRenewal(leaf *x509.Certificate, ari acme.RenewalInfo
 		return true
 	}
 
-	// finally, if the certificate is expiring imminently, always attempt a renewal;
+	// if the certificate is expiring imminently, always attempt a renewal;
 	// we check both a (very low) lifetime ratio and also a strict difference between
 	// the time until expiration and the interval at which we run the standard maintenance
 	// routine to check for renewals, to accommodate both exceptionally long and short
@@ -185,6 +185,15 @@ func (cfg *Config) certNeedsRenewal(leaf *x509.Certificate, ari acme.RenewalInfo
 		return true
 	}
 
+	// An application can advance renewal without delaying the usual checks.
+	// Skip certificates issued since then, otherwise a replacement that still
+	// matches the application's criteria would be renewed over and over.
+	if cfg.RenewAt != nil {
+		if at := cfg.RenewAt(leaf); !at.IsZero() && !time.Now().Before(at) && leaf.NotBefore.Before(at) {
+			logger.Info("certificate due for early renewal", zap.Time("renew_at", at))
+			return true
+		}
+	}
 	return false
 }
 
@@ -304,6 +313,10 @@ func (cfg *Config) loadManagedCertificate(ctx context.Context, domain string, st
 	if err != nil {
 		return Certificate{}, err
 	}
+	return cfg.managedCertificateFromResource(ctx, certRes)
+}
+
+func (cfg *Config) managedCertificateFromResource(ctx context.Context, certRes CertificateResource) (Certificate, error) {
 	cert, err := cfg.makeCertificateWithOCSP(ctx, certRes.CertificatePEM, certRes.PrivateKeyPEM)
 	if err != nil {
 		// the assets were all there, they just don't make a certificate
@@ -374,11 +387,11 @@ func (cfg *Config) CacheUnmanagedTLSCertificate(ctx context.Context, tlsCert tls
 	if time.Now().After(cert.Leaf.NotAfter) {
 		cfg.Logger.Warn("unmanaged certificate has expired",
 			zap.Time("not_after", cert.Leaf.NotAfter),
-			zap.Strings("sans", cert.Names))
+			zap.Strings("subjects", cert.Names))
 	} else if time.Until(cert.Leaf.NotAfter) < 24*time.Hour {
 		cfg.Logger.Warn("unmanaged certificate expires within 1 day",
 			zap.Time("not_after", cert.Leaf.NotAfter),
-			zap.Strings("sans", cert.Names))
+			zap.Strings("subjects", cert.Names))
 	}
 	if !cfg.OCSP.DisableStapling {
 		err = stapleOCSP(ctx, cfg.OCSP, cfg.cachedStorage(), &cert, nil)
@@ -521,33 +534,25 @@ func fillCertFromLeaf(cert *Certificate, tlsCert tls.Certificate) error {
 		cert.Certificate.Leaf = leaf
 	}
 
-	// for convenience, we do want to assemble all the
-	// subjects on the certificate into one list
-	if leaf.Subject.CommonName != "" { // TODO: CommonName is deprecated
-		cert.Names = []string{strings.ToLower(leaf.Subject.CommonName)}
-	}
+	// An issuer may set a descriptive CommonName unrelated to the SAN
+	// used to store and reload a managed certificate (see #356).
 	for _, name := range leaf.DNSNames {
-		if name != leaf.Subject.CommonName { // TODO: CommonName is deprecated
-			cert.Names = append(cert.Names, strings.ToLower(name))
-		}
+		cert.Names = append(cert.Names, strings.ToLower(name))
 	}
 	for _, ip := range leaf.IPAddresses {
-		if ipStr := ip.String(); ipStr != leaf.Subject.CommonName { // TODO: CommonName is deprecated
-			cert.Names = append(cert.Names, strings.ToLower(ipStr))
-		}
+		cert.Names = append(cert.Names, strings.ToLower(ip.String()))
 	}
 	for _, email := range leaf.EmailAddresses {
-		if email != leaf.Subject.CommonName { // TODO: CommonName is deprecated
-			cert.Names = append(cert.Names, strings.ToLower(email))
-		}
+		cert.Names = append(cert.Names, strings.ToLower(email))
 	}
 	for _, u := range leaf.URIs {
-		if u.String() != leaf.Subject.CommonName { // TODO: CommonName is deprecated
-			cert.Names = append(cert.Names, u.String())
-		}
+		cert.Names = append(cert.Names, u.String())
 	}
 	if len(cert.Names) == 0 {
-		return fmt.Errorf("certificate has no names")
+		if leaf.Subject.CommonName != "" {
+			return fmt.Errorf("certificate has only a CommonName and requires a subject alternative name")
+		}
+		return fmt.Errorf("certificate has no SANs")
 	}
 
 	cert.hash = hashCertificateChain(cert.Certificate.Certificate)
