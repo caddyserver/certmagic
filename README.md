@@ -558,7 +558,9 @@ The [pkg.go.dev](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#OnD
 
 CertMagic relies on storage to store certificates and other TLS assets (OCSP staple cache, coordinating locks, etc). Persistent storage is a requirement when using CertMagic: ephemeral storage will likely lead to rate limiting on the CA-side as CertMagic will always have to get new certificates.
 
-By default, CertMagic stores assets on the local file system in `$HOME/.local/share/certmagic` (and honors `$XDG_DATA_HOME` if set). CertMagic will create the directory if it does not exist. If writes are denied, things will not be happy, so make sure CertMagic can write to it!
+By default, CertMagic stores assets in `$HOME/.local/share/certmagic` on Unix-like systems and `%APPDATA%\certmagic` on Windows. Setting `XDG_DATA_HOME` overrides either default and selects the `certmagic` subdirectory there. CertMagic creates the directory as needed, so make sure it can write there.
+
+On Windows, existing installations keep using `.local\share\certmagic` under the user's home directory, even if both locations exist. CertMagic also uses this location if `APPDATA` is missing or relative. To migrate, stop all instances sharing the store, move the entire `certmagic` directory to `%APPDATA%\certmagic`, then restart them. If the destination already exists, check its contents before moving anything. Applications that configure their own storage, including Caddy, are unaffected.
 
 The notion of a "cluster" or "fleet" of instances that may be serving the same site and sharing certificates, etc, is tied to storage. Simply, any instances that use the same storage facilities are considered part of the cluster. So if you deploy 100 instances of CertMagic behind a load balancer, they are all part of the same cluster if they share the same storage configuration. Sharing storage could be mounting a shared folder, or implementing some other distributed storage system such as a database server or KV store.
 
