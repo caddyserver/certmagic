@@ -617,7 +617,7 @@ func (cfg *Config) renewLockLease(ctx context.Context, storage Storage, lockKey 
 	}
 	leaseDuration = leaseDuration + DefaultACME.CertObtainTimeout
 	log := cfg.Logger.Named("renewLockLease")
-	log.Debug("renewing lock lease", zap.String("lockKey", lockKey), zap.Int("attempt", attempt))
+	log.Debug("renewing lock lease", zap.String("lock_key", lockKey), zap.Int("attempt", attempt))
 
 	err := l.RenewLockLease(ctx, lockKey, leaseDuration)
 	if err == nil {
@@ -756,7 +756,7 @@ func (cfg *Config) obtainCertWithLock(ctx context.Context, log *zap.Logger, name
 			issuerKeys = append(issuerKeys, issuer.IssuerKey())
 
 			log.Debug(fmt.Sprintf("trying issuer %d/%d", i+1, len(cfg.Issuers)),
-				zap.String("issuer", issuer.IssuerKey()))
+				zap.String("issuer_key", issuer.IssuerKey()))
 
 			if prechecker, ok := issuer.(PreChecker); ok {
 				err = prechecker.PreCheck(ctx, []string{name}, interactive)
@@ -795,7 +795,7 @@ func (cfg *Config) obtainCertWithLock(ctx context.Context, log *zap.Logger, name
 			}
 			log.Error("could not get certificate from issuer",
 				zap.String("identifier", name),
-				zap.String("issuer", issuer.IssuerKey()),
+				zap.String("issuer_key", issuer.IssuerKey()),
 				zap.Error(errToLog))
 		}
 		if err != nil {
@@ -830,7 +830,7 @@ func (cfg *Config) obtainCertWithLock(ctx context.Context, log *zap.Logger, name
 
 		log.Info("certificate obtained successfully",
 			zap.String("identifier", name),
-			zap.String("issuer", issuerUsed.IssuerKey()))
+			zap.String("issuer_key", issuerUsed.IssuerKey()))
 
 		certKey := certRes.NamesKey()
 
@@ -1107,7 +1107,7 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 			}
 			log.Error("could not get certificate from issuer",
 				zap.String("identifier", name),
-				zap.String("issuer", issuer.IssuerKey()),
+				zap.String("issuer_key", issuer.IssuerKey()),
 				zap.Error(errToLog))
 		}
 		if err != nil {
@@ -1143,7 +1143,7 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, retry, int
 
 		log.Info("certificate renewed successfully",
 			zap.String("identifier", name),
-			zap.String("issuer", issuerKey))
+			zap.String("issuer_key", issuerKey))
 
 		certKey := newCertRes.NamesKey()
 

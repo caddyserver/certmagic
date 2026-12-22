@@ -603,6 +603,50 @@ cache.RemoveManaged([]certmagic.SubjectIssuer{{Subject: "old.example.com"}})
 
 `RemoveManaged` removes matching managed certificates from memory and stops their maintenance in this cache. It leaves the stored assets intact and does not revoke the certificates. If you use on-demand TLS, update your permission policy first so a later handshake cannot load or obtain a certificate for the removed domain.
 
+## Logging conventions
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `identifier` | String | The individual name being requested, authorized, obtained or renewed. |
+| `identifiers` | Array of strings | The names associated with a certificate, CSR or order, even when there is only one. |
+| `subjects` | Array of strings | Names covered by the certificate being selected, cached or inspected. |
+| `challenge_type` | String | The validation challenge type, such as `http-01` or `tls-alpn-01`. |
+| `server_name` | String | Server name from the TLS handshake or the name used for an on-demand operation. |
+| `remote` | String | Network address of the connecting peer. |
+| `issuer_key` | String | CertMagic’s identifier for the configured issuer. |
+| `ca` | String | ACME CA directory URL. |
+| `managed` | Boolean | Whether CertMagic manages renewal of this certificate. |
+| `hash` | String | Hash of the full certificate chain used to identify a cache entry. |
+| `expiration` | Timestamp | When CertMagic considers the certificate expired. |
+| `not_after` | Timestamp | The certificate’s inclusive X.509 validity end time. |
+| `remaining` | Duration | Time until expiration, negative for expired certificates. |
+| `distributed` | Boolean | Whether challenge data came from shared storage. |
+| `lock_key` | String | Name of the storage lock used to coordinate an operation. |
+| `ocsp_next_update` | Timestamp | OCSP response’s `NextUpdate` time. |
+| `ari_retry_after` | Timestamp | When to check ACME Renewal Information (ARI) again, if specified by the CA. |
+
+For example, a certificate selection log can show `"identifier": "www.example.com"` and `"subjects": ["*.example.com"]` together. To find most individual and resource-level operations for a name, check whether `identifier` equals the name or `identifiers` contains it. A few messages use other fields, like `subject`, `domain` or `host`.
+
+### Updating log queries
+
+Update filters and dashboards that use the previous field names. These changes apply only to structured logs. Event payloads are unchanged.
+
+| Previous log field | New log field |
+| --- | --- |
+| `challenge` | `challenge_type` |
+| `issuer` | `issuer_key` |
+| `remote_addr` | `remote` |
+| `sni` | `server_name` |
+| `cert_hash` | `hash` |
+| `lockKey` | `lock_key` |
+| `sans`, `names` | `subjects` |
+| `cert_expiry` (ARI), `not_after` (on-demand renewal failure) | `expiration` |
+| `next_update` (OCSP) | `ocsp_next_update` |
+| `next_update` (ARI), `next_ari_update`, `next_refresh` | `ari_retry_after` |
+| `renewal_time` (ARI) | `selected_time` |
+
+Raw X.509 `not_after` fields keep their name. In ARI logs, `expiration` replaces `cert_expiry` and reports the first second after the inclusive X.509 `NotAfter` timestamp.
+
 ## Events
 
 (Events are new and still experimental, so they may change.)

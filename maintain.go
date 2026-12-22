@@ -495,9 +495,9 @@ func (cfg *Config) loadStoredACMECertificateMetadata(ctx context.Context, cert C
 func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.Logger) (updatedCert Certificate, changed bool, err error) {
 	logger = logger.With(
 		zap.Strings("identifiers", cert.Names),
-		zap.String("cert_hash", cert.hash),
+		zap.String("hash", cert.hash),
 		zap.String("ari_unique_id", cert.ari.UniqueIdentifier),
-		zap.Time("cert_expiry", cert.Leaf.NotAfter))
+		zap.Time("expiration", expiresAt(cert.Leaf)))
 
 	updatedCert = cert
 	oldARI := cert.ari
@@ -555,7 +555,7 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 			updatedCert.ari = newARI // might as well give it the new ARI for the benefit of our caller, but it won't be updated in the cache or in storage
 			logger.Warn("loaded newer ARI from storage, but certificate is no longer in cache; newer ARI will be returned to caller, but not persisted in the cache",
 				zap.Time("selected_time", newARI.SelectedTime),
-				zap.Timep("next_update", newARI.RetryAfter),
+				zap.Timep("ari_retry_after", newARI.RetryAfter),
 				zap.String("explanation_url", newARI.ExplanationURL))
 			return
 		}
@@ -563,8 +563,8 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 		cfg.certCache.cache[cert.hash] = updatedCert
 		cfg.certCache.mu.Unlock()
 		logger.Info("reloaded ARI with newer one in storage",
-			zap.Timep("next_refresh", newARI.RetryAfter),
-			zap.Time("renewal_time", newARI.SelectedTime))
+			zap.Time("selected_time", newARI.SelectedTime),
+			zap.Timep("ari_retry_after", newARI.RetryAfter))
 		return
 	}
 
@@ -581,7 +581,7 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 				// (meaning, different from the one that issued the cert, thus the only one
 				// that would have any ARI for it) if multiple ACME CAs are configured
 				logger.Error("failed updating renewal info from ACME CA",
-					zap.String("issuer", iss.IssuerKey()),
+					zap.String("issuer_key", iss.IssuerKey()),
 					zap.Error(err))
 				continue
 			}
@@ -611,7 +611,7 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 				updatedCert.ari = newARI // might as well give it the new ARI for the benefit of our caller, but it won't be updated in the cache or in storage
 				logger.Warn("obtained ARI update, but certificate no longer in cache; ARI update will be returned to caller, but not stored",
 					zap.Time("selected_time", newARI.SelectedTime),
-					zap.Timep("next_update", newARI.RetryAfter),
+					zap.Timep("ari_retry_after", newARI.RetryAfter),
 					zap.String("explanation_url", newARI.ExplanationURL))
 				return
 			}
@@ -648,7 +648,7 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 
 			logger.Info("updated and stored ACME renewal information",
 				zap.Time("selected_time", newARI.SelectedTime),
-				zap.Timep("next_update", newARI.RetryAfter),
+				zap.Timep("ari_retry_after", newARI.RetryAfter),
 				zap.String("explanation_url", newARI.ExplanationURL))
 
 			return
@@ -960,7 +960,7 @@ func (cfg *Config) forceRenew(ctx context.Context, logger *zap.Logger, cert Cert
 		if err != nil {
 			logger.Error("could not remove compromised private key from use",
 				zap.Strings("identifiers", cert.Names),
-				zap.String("issuer", cert.issuerKey),
+				zap.String("issuer_key", cert.issuerKey),
 				zap.Error(err))
 		}
 		obtainInsteadOfRenew = true
@@ -1018,7 +1018,7 @@ func (cfg *Config) moveCompromisedPrivateKey(ctx context.Context, cert Certifica
 	logger.Info("removed certificate's compromised private key from use",
 		zap.String("storage_path", compromisedPrivKeyStorageKey),
 		zap.Strings("identifiers", cert.Names),
-		zap.String("issuer", cert.issuerKey))
+		zap.String("issuer_key", cert.issuerKey))
 
 	return nil
 }

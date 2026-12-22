@@ -107,7 +107,7 @@ func (cfg *Config) certNeedsRenewal(leaf *x509.Certificate, ari acme.RenewalInfo
 			zap.Strings("subjects", leaf.DNSNames),
 			zap.Time("expiration", expiration),
 			zap.String("ari_cert_id", ari.UniqueIdentifier),
-			zap.Timep("next_ari_update", ari.RetryAfter),
+			zap.Timep("ari_retry_after", ari.RetryAfter),
 			zap.Duration("renew_check_interval", renewCheckInterval),
 			zap.Time("window_start", ari.SuggestedWindow.Start),
 			zap.Time("window_end", ari.SuggestedWindow.End))
@@ -383,11 +383,11 @@ func (cfg *Config) CacheUnmanagedTLSCertificate(ctx context.Context, tlsCert tls
 	if time.Now().After(cert.Leaf.NotAfter) {
 		cfg.Logger.Warn("unmanaged certificate has expired",
 			zap.Time("not_after", cert.Leaf.NotAfter),
-			zap.Strings("sans", cert.Names))
+			zap.Strings("subjects", cert.Names))
 	} else if time.Until(cert.Leaf.NotAfter) < 24*time.Hour {
 		cfg.Logger.Warn("unmanaged certificate expires within 1 day",
 			zap.Time("not_after", cert.Leaf.NotAfter),
-			zap.Strings("sans", cert.Names))
+			zap.Strings("subjects", cert.Names))
 	}
 	if !cfg.OCSP.DisableStapling {
 		err = stapleOCSP(ctx, cfg.OCSP, cfg.cachedStorage(), &cert, nil)
