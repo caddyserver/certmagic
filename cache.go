@@ -71,6 +71,9 @@ type Cache struct {
 	managedLoads   map[string]*managedLoad
 	managedLoadsMu sync.Mutex
 
+	// Manual renewals in progress, keyed by exact subject and protected by mu.
+	renewals map[string]*managedRenewal
+
 	// Close this channel to cancel asset maintenance
 	stopChan chan struct{}
 
