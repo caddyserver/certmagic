@@ -19,12 +19,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
-	"slices"
 	"strings"
 	"time"
 
-	"github.com/caddyserver/certmagic/internal/renewaljournal"
 	"golang.org/x/net/idna"
 )
 
@@ -41,11 +38,10 @@ type RenewOptions struct {
 // managed name, including the wildcard if applicable. This method does not
 // obtain a certificate for a missing name or expand wildcard matches.
 //
-// Peers sharing storage poll for forced renewals roughly once a minute
-// by default, including for cached on-demand certificates. See
-// [CacheOptions.RenewalJournalPollInterval]. Notifications are best effort
-// and expire after 24 hours. A publication failure is logged and does not
-// undo renewal. Verify each peer separately for urgent key rotations.
+// Other instances sharing storage aren't notified. They may keep serving
+// the old certificate until they check its ACME Renewal Information (ARI)
+// again, which is typically within hours, or until it's due for renewal
+// if there's none. For urgent key rotations, restart the other instances.
 //
 // Concurrent calls for the same config, name and options share one attempt.
 // The first caller's context controls that attempt. Other callers can stop
@@ -116,10 +112,6 @@ type managedRenewal struct {
 	old  Certificate
 	done chan struct{}
 
-	// Hash of the certificate that was replaced in storage, which is
-	// different from old if a peer renewed it since we loaded that one.
-	storedHash string
-
 	cert Certificate
 	err  error
 }
@@ -146,16 +138,16 @@ func (r *managedRenewal) checkReplacement(name string) error {
 	return fmt.Errorf("replacement certificate lacks exact name %q", name)
 }
 
-// install replaces the old certificate in the cache. If name is set, it
-// replaces the managed certificate currently cached for it instead if
-// the old one is gone, since maintenance may have just swapped it for one
-// that was renewed right before this renewal.
+// install replaces the old certificate in the cache. If that is gone,
+// it replaces the managed certificate currently cached for name instead,
+// since maintenance may have just swapped it for one that was renewed
+// right before this renewal.
 func (r *managedRenewal) install(name string) error {
 	cache := r.cfg.certCache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	current, ok := cache.cache[r.old.hash]
-	if !ok && name != "" {
+	if !ok {
 		if hashes := cache.cacheIndex[name]; len(hashes) == 1 {
 			current, ok = cache.cache[hashes[0]]
 		}
@@ -167,125 +159,4 @@ func (r *managedRenewal) install(name string) error {
 	cache.removeCertificate(current)
 	cache.unsyncedCacheCertificate(r.cert)
 	return nil
-}
-
-func (cfg *Config) publishRenewal(ctx context.Context, name string, r *managedRenewal) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	return withStorageFolderLock(ctx, cfg.Storage, cfg.Logger, renewaljournal.Key, func() error {
-		// Peers may have either the certificate that we had
-		// in memory or a newer one that was in storage.
-		return renewaljournal.Record(ctx, cfg.Storage, []string{r.old.hash, r.storedHash}, renewaljournal.Notice{
-			Name: name, Issuer: r.cert.issuerKey, Hash: r.cert.hash,
-		})
-	})
-}
-
-// RefreshRenewals checks shared storage for recent forced renewals and
-// reloads matching certificates in this cache, even if polling is disabled.
-// It never requests issuance. It returns combined errors for failed reads
-// and reloads, leaving those certificates in place. Success does not imply
-// that a particular renewal was published or is still in the journal.
-func (c *Cache) RefreshRenewals(ctx context.Context) error {
-	c.mu.Lock()
-	if c.journalRefresh == nil {
-		c.journalRefresh = make(chan struct{}, 1)
-	}
-	gate := c.journalRefresh
-	c.mu.Unlock()
-	select {
-	case gate <- struct{}{}:
-		defer func() { <-gate }()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var errs []error
-	// Never hold the cache lock during storage I/O.
-	c.mu.RLock()
-	managed := make([]Certificate, 0, len(c.cache))
-	for _, cert := range c.cache {
-		if cert.managed {
-			managed = append(managed, cert)
-		}
-	}
-	c.mu.RUnlock()
-	// Get the storage from the current configs, since certificates can outlive
-	// the config they were loaded with, whose storage may have been closed.
-	// Use reflect.Value for identity since Storage values need not be comparable.
-	stores := make(map[reflect.Value]map[string]Certificate)
-	for _, cert := range managed {
-		cfg, err := c.getConfig(cert)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("getting config for %v: %w", cert.Names, err))
-			continue
-		}
-		if cfg == nil || cfg.Storage == nil {
-			continue
-		}
-		s := reflect.ValueOf(cfg.Storage)
-		if stores[s] == nil {
-			stores[s] = make(map[string]Certificate)
-		}
-		stores[s][cert.hash] = cert
-	}
-	for s, certs := range stores {
-		j, err := renewaljournal.Read(ctx, s.Interface().(Storage))
-		if err != nil {
-			errs = append(errs, fmt.Errorf("reading renewal journal: %w", err))
-			continue
-		}
-		for hash, n := range j {
-			if ctx.Err() != nil {
-				return errors.Join(append(errs, ctx.Err())...)
-			}
-			old, ok := certs[hash]
-			if !ok || !slices.Contains(old.Names, n.Name) {
-				continue
-			}
-			c.mu.RLock()
-			_, ok = c.cache[hash]
-			c.mu.RUnlock()
-			if !ok {
-				continue // replaced or evicted in the meantime
-			}
-			if err := c.applyRenewal(ctx, old, n); err != nil {
-				errs = append(errs, fmt.Errorf("reloading forced renewal for %q: %w", n.Name, err))
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func (c *Cache) applyRenewal(ctx context.Context, old Certificate, n renewaljournal.Notice) error {
-	cfg, err := c.getConfig(old)
-	if err != nil {
-		return err
-	}
-	// Resolve the issuer through local policy. A name-only lookup might
-	// select the still-valid certificate from a previous issuer.
-	for _, issuer := range cfg.Issuers {
-		if issuer.IssuerKey() != n.Issuer {
-			continue
-		}
-		res, err := cfg.loadCertResource(ctx, issuer, n.Name, cfg.groundTruthStorage())
-		if err != nil {
-			return err
-		}
-		cert, err := cfg.managedCertificateFromResource(ctx, res)
-		if err != nil {
-			return err
-		}
-		if cert.hash != n.Hash {
-			return fmt.Errorf("stored certificate does not match renewal notice")
-		}
-		r := managedRenewal{cfg: cfg, old: old, cert: cert}
-		if err := r.checkReplacement(n.Name); err != nil {
-			return err
-		}
-		return r.install("")
-	}
-	return fmt.Errorf("renewal issuer %q is not configured", n.Issuer)
 }

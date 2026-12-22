@@ -424,16 +424,6 @@ To do so, simply ensure that each instance is using the same Storage. That is th
 
 The default Storage is implemented using the file system, so mounting the same shared folder is sufficient (see [Storage](#storage) for more on that)! If you need an alternate Storage implementation, feel free to use one, provided that all the instances use the _same_ one. :)
 
-**Forced renewal in a cluster.** Call `Config.RenewManagedCertificate` once on one instance. It updates the calling cache immediately and publishes a notice in shared storage at `maintenance/renewals.json`. Peers poll each storage instance every 60–70 seconds by default while they have managed certificates cached there. A peer with a matching old certificate loads the replacement directly from shared storage, even for on-demand certificates. It keeps serving the current certificate if the reload fails and retries on the next poll.
-
-For backends that charge per read, set `CacheOptions.RenewalJournalPollInterval` to a longer duration. For example, `15 * time.Minute` schedules 96 journal reads per day per cache and active storage instance. Zero selects the default. A negative value disables polling while still publishing local forced renewals for peers.
-
-To trigger a refresh immediately, call `cache.RefreshRenewals(ctx)` on each peer. This checks the journal once even when polling is disabled. It never issues certificates. For example, an orchestrator can trigger this after a successful forced renewal to avoid ongoing polling costs.
-
-Notices expire after 24 hours. Each write removes expired notices. Publication failures are logged without undoing a successful renewal. A peer that misses the notice may continue serving the old certificate and key until normal renewal is due. The regular maintenance check (every 10 minutes by default) checks renewal eligibility. For on-demand certificates, handshakes trigger that check.
-
-For urgent key rotation, verify the certificate served by each instance. Refresh any stale caches from authoritative storage. Forcing renewal separately on each instance can trigger multiple issuances.
-
 See [Storage](#storage) and the associated [pkg.go.dev](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#Storage) for more information!
 
 

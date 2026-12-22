@@ -277,7 +277,7 @@ func (cfg *Config) loadCertResource(ctx context.Context, issuer Issuer, certName
 		return CertificateResource{}, fmt.Errorf("decoding certificate metadata: %v", err)
 	}
 
-	// the local cache may have missed a peer renewal, so a cached
+	// the local cache only learns of renewals this instance does, so a cached
 	// certificate due for renewal is the one a peer most likely replaced; the
 	// Storage read refreshes the local copy, so this is paid once per renewal
 	if ls, ok := storage.(localCacheStorage); ok && ls.readLocal {
@@ -300,21 +300,6 @@ func hashCertificateChain(certChain [][]byte) string {
 		h.Write(certInChain)
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
-}
-
-// hashCertificatePEM is like hashCertificateChain, but for a PEM bundle.
-func hashCertificatePEM(bundle []byte) string {
-	var chain [][]byte
-	for {
-		var block *pem.Block
-		block, bundle = pem.Decode(bundle)
-		if block == nil {
-			return hashCertificateChain(chain)
-		}
-		if block.Type == "CERTIFICATE" {
-			chain = append(chain, block.Bytes)
-		}
-	}
 }
 
 func namesFromCSR(csr *x509.CertificateRequest) []string {

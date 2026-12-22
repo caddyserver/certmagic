@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	weakrand "math/rand/v2"
 	"path"
 	"runtime"
 	"strings"
@@ -62,18 +61,6 @@ func (certCache *Cache) maintainAssets(panicCount int) {
 	ocspTicker := time.NewTicker(certCache.options.OCSPCheckInterval)
 	certCache.optionsMu.RUnlock()
 
-	journalTimer := func() <-chan time.Time {
-		certCache.optionsMu.RLock()
-		interval := certCache.options.RenewalJournalPollInterval
-		certCache.optionsMu.RUnlock()
-		if interval == 0 {
-			// Spread default journal reads across instances sharing storage.
-			interval = time.Minute + weakrand.N(10*time.Second)
-		}
-		// Tick returns nil for negative intervals, disabling the select case.
-		return time.Tick(interval)
-	}
-	journalTicks := journalTimer()
 	log.Info("started background certificate maintenance")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -81,15 +68,6 @@ func (certCache *Cache) maintainAssets(panicCount int) {
 
 	for {
 		select {
-		case <-certCache.journalIntervalChanged:
-			journalTicks = journalTimer()
-		case <-journalTicks:
-			pollCtx, stop := context.WithTimeout(ctx, 30*time.Second)
-			err := certCache.RefreshRenewals(pollCtx)
-			stop()
-			if err != nil {
-				log.Warn("refreshing forced renewals", zap.Error(err))
-			}
 		case <-renewalTicker.C:
 			err := certCache.RenewManagedCertificates(ctx)
 			if err != nil {

@@ -1012,10 +1012,6 @@ func (cfg *Config) renewStoredCert(ctx context.Context, name string, force, retr
 			return err
 		}
 
-		if live != nil {
-			live.storedHash = hashCertificatePEM(certRes.CertificatePEM)
-		}
-
 		// check if renew is still needed - might have been renewed while waiting for lock
 		timeLeft, leaf, needsRenew := cfg.managedCertNeedsRenewal(certRes, false)
 		if !needsRenew {
@@ -1166,14 +1162,8 @@ func (cfg *Config) renewStoredCert(ctx context.Context, name string, force, retr
 		}
 
 		if live != nil {
-			installErr := live.install(name)
-			// Publish while still holding the issuance lock so notices for
-			// this name follow the same order as the writes to storage.
-			if err := cfg.publishRenewal(ctx, name, live); err != nil {
-				log.Warn("certificate saved but peers may keep serving the old certificate", zap.String("identifier", name), zap.Error(err))
-			}
-			if installErr != nil {
-				return installErr
+			if err := live.install(name); err != nil {
+				return err
 			}
 		}
 
