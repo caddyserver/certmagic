@@ -241,6 +241,18 @@ func (iss *ACMEIssuer) newACMEClient(useTestCA bool) (*acmez.Client, error) {
 	return client, nil
 }
 
+// GetDirectory returns the ACME directory of the CA (not of TestCA) without
+// creating an account. For example, applications can use it to show a link
+// to the CA's terms of service, which is Meta.TermsOfService if Meta is not
+// nil. The result may be cached and must not be modified.
+func (iss *ACMEIssuer) GetDirectory(ctx context.Context) (acme.Directory, error) {
+	client, err := iss.newBasicACMEClient()
+	if err != nil {
+		return acme.Directory{}, err
+	}
+	return client.GetDirectory(ctx)
+}
+
 // newBasicACMEClient sets up a basically-functional ACME client that is not capable
 // of solving challenges but can provide basic interactions with the server.
 func (iss *ACMEIssuer) newBasicACMEClient() (*acmez.Client, error) {
