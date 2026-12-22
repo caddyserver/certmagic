@@ -24,6 +24,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"os"
 	"reflect"
@@ -167,12 +168,16 @@ type fakeIssuer struct {
 	key        string
 	certPEM    []byte
 	issueCalls int
+	err        error
 }
 
 func (f *fakeIssuer) IssuerKey() string { return f.key }
 
 func (f *fakeIssuer) Issue(_ context.Context, csr *x509.CertificateRequest) (*IssuedCertificate, error) {
 	f.issueCalls++
+	if f.err != nil {
+		return nil, f.err
+	}
 	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -257,5 +262,233 @@ func TestRenewCertObtainsWhenIssuerChanged(t *testing.T) {
 	}
 	if !cfg.storageHasCertResources(ctx, newIssuer, domain) {
 		t.Errorf("expected certificate resources to be stored under the new issuer %q after renewal", newIssuer.IssuerKey())
+	}
+}
+
+// renewalStorage deliberately exposes only the required Storage interface.
+// Hooks allow a save or cleanup to finish at a specific point in the scan.
+type renewalStorage struct {
+	Storage
+	beforeLock   func(string) error
+	afterLoad    func(string) error
+	beforeDelete func()
+}
+
+func (s renewalStorage) Lock(ctx context.Context, key string) error {
+	if s.beforeLock != nil {
+		if err := s.beforeLock(key); err != nil {
+			return err
+		}
+	}
+	return s.Storage.Lock(ctx, key)
+}
+
+func (s renewalStorage) Load(ctx context.Context, key string) ([]byte, error) {
+	b, err := s.Storage.Load(ctx, key)
+	if err == nil && s.afterLoad != nil {
+		if err := s.afterLoad(key); err != nil {
+			return nil, err
+		}
+	}
+	return b, err
+}
+
+func (s renewalStorage) Delete(ctx context.Context, key string) error {
+	if s.beforeDelete != nil {
+		s.beforeDelete()
+	}
+	return s.Storage.Delete(ctx, key)
+}
+
+func TestRenewCertAfterCleanup(t *testing.T) {
+	issuerErr := errors.New("issuer unavailable")
+	for _, tc := range []struct {
+		name    string
+		renew   func(*Config, context.Context, string, bool) error
+		wantErr error
+	}{
+		{"sync", (*Config).RenewCertSync, nil},
+		{"async", (*Config).RenewCertAsync, nil},
+		{"single attempt", (*Config).renewCertOnce, issuerErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			const domain = "kit.test"
+			base := &FileStorage{Path: t.TempDir()}
+			issuer := &fakeIssuer{key: "local", err: tc.wantErr}
+			cfg := newWithCache(new(Cache), Config{Issuers: []Issuer{issuer}, Storage: base, Logger: defaultTestLogger})
+			saveTestCertResource(t, cfg, issuer, domain, time.Now().Add(-120*24*time.Hour))
+
+			// Cleanup wins just before renewal acquires the issuance lock.
+			locks := 0
+			cfg.Storage = renewalStorage{Storage: base, beforeLock: func(key string) error {
+				if key == cfg.lockKey(certIssueLockOp, domain) {
+					locks++
+					return base.Delete(ctx, StorageKeys.CertsSitePrefix(issuer.key, domain))
+				}
+				return nil
+			}}
+			if err := tc.renew(cfg, ctx, domain, false); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("renew: got %v, want %v", err, tc.wantErr)
+			}
+			if locks != 1 || issuer.issueCalls != 1 {
+				t.Fatalf("got %d issuance locks and %d attempts, want one each", locks, issuer.issueCalls)
+			}
+			if tc.wantErr == nil {
+				assertCertResourceStored(t, base, issuer, domain)
+				if got, err := base.Load(ctx, StorageKeys.SiteCert(issuer.key, domain)); err != nil || !bytes.Equal(got, issuer.certPEM) {
+					t.Fatalf("stored certificate: %q, %v", got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRenewCertReturnsStorageError(t *testing.T) {
+	const domain = "kit.test"
+	base := &FileStorage{Path: t.TempDir()}
+	issuer := &fakeIssuer{key: "local"}
+	cfg := newWithCache(new(Cache), Config{Issuers: []Issuer{issuer}, Storage: base, Logger: defaultTestLogger})
+	saveTestCertResource(t, cfg, issuer, domain, time.Now())
+	permErr := errors.New("permission denied")
+	cfg.Storage = renewalStorage{Storage: base, afterLoad: func(key string) error {
+		if key == StorageKeys.SiteCert(issuer.key, domain) {
+			return permErr
+		}
+		return nil
+	}}
+	if err := cfg.RenewCertSync(t.Context(), domain, false); !errors.Is(err, permErr) || issuer.issueCalls != 0 {
+		t.Fatalf("got %v and %d issuance attempts, want storage error and no issuance", err, issuer.issueCalls)
+	}
+}
+
+func TestDeleteExpiredCertsLocksFolderDuringDeletion(t *testing.T) {
+	const domain = "kit.test"
+	base := &FileStorage{Path: t.TempDir()}
+	issuer := &fakeIssuer{key: "local"}
+	cfg := &Config{Storage: base, Logger: defaultTestLogger}
+	saveTestCertResource(t, cfg, issuer, domain, time.Now().Add(-120*24*time.Hour))
+	fresh := testIssuedCertResource(t, issuer, domain, time.Now())
+	cfg.Storage = trySaveStorage{base}
+	var saveErr error
+	storage := renewalStorage{Storage: base, beforeDelete: func() {
+		saveErr = cfg.saveCertResource(t.Context(), issuer, fresh)
+	}}
+	if err := deleteExpiredCerts(t.Context(), storage, defaultTestLogger, 14*24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(saveErr, errFolderLocked) {
+		t.Fatalf("save during cleanup: got %v, want lock contention", saveErr)
+	}
+	if err := cfg.saveCertResource(t.Context(), issuer, fresh); err != nil {
+		t.Fatal(err)
+	}
+	assertCertResourceStored(t, base, issuer, domain)
+}
+
+func TestDeleteExpiredCertsRechecksBeforeDelete(t *testing.T) {
+	ctx := t.Context()
+	const domain = "kit.test"
+	base := &FileStorage{Path: t.TempDir()}
+	issuer := &fakeIssuer{key: "local"}
+	cfg := &Config{Storage: base, Logger: defaultTestLogger}
+	saveTestCertResource(t, cfg, issuer, domain, time.Now().Add(-120*24*time.Hour))
+	fresh := testIssuedCertResource(t, issuer, domain, time.Now().Add(-time.Hour))
+	certKey := StorageKeys.SiteCert(issuer.key, domain)
+	replaced := false
+	storage := renewalStorage{Storage: base, afterLoad: func(key string) error {
+		if key == certKey && !replaced {
+			replaced = true
+			return cfg.saveCertResource(ctx, issuer, fresh)
+		}
+		return nil
+	}}
+	if err := deleteExpiredCerts(ctx, storage, defaultTestLogger, 14*24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if !replaced {
+		t.Fatal("cleaner never read the expired certificate")
+	}
+	assertCertResourceStored(t, base, issuer, domain)
+	if got, err := base.Load(ctx, certKey); err != nil || !bytes.Equal(got, fresh.CertificatePEM) {
+		t.Fatalf("renewed certificate lost: %v", err)
+	}
+}
+
+// Reproduce the startup ordering in caddyserver/caddy#4776 and
+// caddyserver/caddy#8533: management caches the old certificate, then
+// cleanup removes its files before renewal acquires the issuance lock.
+func TestManageOneAndCleanStorageRaceReplacesExpiredCertInCache(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	const domain = "kit.test"
+	base := &FileStorage{Path: t.TempDir()}
+	cleaned := make(chan error, 1)
+	storage := renewalStorage{Storage: base, beforeLock: func(key string) error {
+		if key != certIssueLockOp+"_"+domain {
+			return nil
+		}
+		err := CleanStorage(ctx, base, CleanStorageOptions{
+			Logger: defaultTestLogger, ExpiredCerts: true, ExpiredCertGracePeriod: 14 * 24 * time.Hour,
+		})
+		if err == nil && base.Exists(ctx, StorageKeys.CertsSitePrefix("local", domain)) {
+			err = errors.New("cleanup did not remove the expired site")
+		}
+		select {
+		case cleaned <- err:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return err
+	}}
+
+	issuer := &fakeIssuer{key: "local"}
+
+	certCache := NewCache(CacheOptions{
+		GetConfigForCert: func(Certificate) (*Config, error) { return nil, nil },
+		Logger:           defaultTestLogger,
+	})
+	defer certCache.Stop()
+
+	cfg := newWithCache(certCache, Config{
+		Issuers: []Issuer{issuer},
+		Storage: storage,
+		Logger:  defaultTestLogger,
+	})
+	saveTestCertResource(t, cfg, issuer, domain, time.Now().Add(-120*24*time.Hour))
+
+	if err := cfg.manageOne(ctx, domain, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-cleaned:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("renewal did not reach the issuance lock")
+	}
+
+	// The background job must replace the cached certificate as well.
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		certs := certCache.AllMatchingCertificates(domain)
+		if len(certs) > 0 && !certs[0].Expired() {
+			break
+		}
+		select {
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for certCache to replace expired cert for %s (cached=%d)", domain, len(certs))
+		case <-ticker.C:
+		}
+	}
+
+	if !cfg.storageHasCertResources(ctx, issuer, domain) {
+		t.Fatalf("expected all 3 certificate assets to remain intact in storage")
 	}
 }

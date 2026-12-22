@@ -15,6 +15,7 @@
 package certmagic
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -837,6 +838,9 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 			}
 
 			for _, assetKey := range siteAssets {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if path.Ext(assetKey) != ".crt" {
 					continue
 				}
@@ -854,25 +858,9 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 					return fmt.Errorf("certificate file %s is malformed; error parsing PEM: %v", assetKey, err)
 				}
 
-				if expiredTime := time.Since(expiresAt(cert)); expiredTime >= gracePeriod {
-					logger.Info("certificate expired beyond grace period; cleaning up",
-						zap.String("asset_key", assetKey),
-						zap.Duration("expired_for", expiredTime),
-						zap.Duration("grace_period", gracePeriod))
-					baseName := strings.TrimSuffix(assetKey, ".crt")
-					for _, relatedAsset := range []string{
-						assetKey,
-						baseName + ".key",
-						baseName + ".json",
-					} {
-						logger.Info("deleting asset because resource expired", zap.String("asset_key", relatedAsset))
-						err := storage.Delete(ctx, relatedAsset)
-						if err != nil {
-							logger.Error("could not clean up asset related to expired certificate",
-								zap.String("base_name", baseName),
-								zap.String("related_asset", relatedAsset),
-								zap.Error(err))
-						}
+				if time.Since(expiresAt(cert)) >= gracePeriod {
+					if err := cleanupExpiredCertAsset(ctx, storage, logger, assetKey, cert, certFile); err != nil {
+						return err
 					}
 				}
 			}
@@ -909,6 +897,38 @@ func deleteEmptySiteFolder(ctx context.Context, storage Storage, logger *zap.Log
 		}
 		logger.Info("deleting site folder because key is empty", zap.String("site_key", siteKey))
 		return storage.Delete(ctx, siteKey)
+	})
+}
+
+// cleanupExpiredCertAsset deletes the certificate if it's still the one that was
+// observed by the scan. The folder lock prevents deleting one that is being saved.
+// A renewal that finds the assets missing obtains a new certificate instead.
+func cleanupExpiredCertAsset(ctx context.Context, storage Storage, logger *zap.Logger, assetKey string, cert *x509.Certificate, observed []byte) error {
+	return withStorageFolderLock(ctx, storage, logger, path.Dir(assetKey), func() error {
+		// A save could have completed since the scan. A different certificate
+		// must be evaluated on its own merits during a subsequent scan.
+		current, err := storage.Load(ctx, assetKey)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("reloading certificate %s: %w", assetKey, err)
+		}
+		if !bytes.Equal(current, observed) {
+			return nil
+		}
+
+		logger.Info("certificate expired beyond grace period; cleaning up",
+			zap.String("asset_key", assetKey), zap.Duration("expired_for", time.Since(expiresAt(cert))))
+		base := strings.TrimSuffix(assetKey, ".crt")
+		// Remove the certificate last so a later scan can retry partial cleanup.
+		for _, key := range []string{base + ".json", base + ".key", assetKey} {
+			if err := storage.Delete(ctx, key); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				logger.Error("deleting expired certificate asset", zap.String("asset_key", key), zap.Error(err))
+				break
+			}
+		}
+		return nil
 	})
 }
 
