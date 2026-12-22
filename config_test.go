@@ -20,11 +20,13 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"os"
 	"reflect"
@@ -490,5 +492,71 @@ func TestManageOneAndCleanStorageRaceReplacesExpiredCertInCache(t *testing.T) {
 
 	if !cfg.storageHasCertResources(ctx, issuer, domain) {
 		t.Fatalf("expected all 3 certificate assets to remain intact in storage")
+	}
+}
+
+// lockHookStorage calls onLock after acquiring any lock.
+type lockHookStorage struct {
+	Storage
+	onLock func()
+}
+
+func (s lockHookStorage) Lock(ctx context.Context, name string) error {
+	err := s.Storage.Lock(ctx, name)
+	s.onLock()
+	return err
+}
+
+// If the process is killed while saving a renewed certificate, storage has the
+// new key with the old certificate. A new certificate must be obtained then, but
+// not if another instance was just saving them before we got the lock.
+func TestMismatchedKeyInStorage(t *testing.T) {
+	const name = "example.com"
+	for _, onDemand := range []bool{false, true} {
+		for _, saving := range []bool{false, true} {
+			t.Run(fmt.Sprintf("on demand=%t/still saving=%t", onDemand, saving), func(t *testing.T) {
+				ctx := t.Context()
+				issuer := &fakeIssuer{key: "local"}
+				cfg, _, _, _ := testLocalCacheConfig(t)
+				cfg.Issuers = []Issuer{issuer}
+				cfg.KeySource = DefaultKeyGenerator
+				cfg.OCSP.DisableStapling = true
+				storage := cfg.Storage
+				previous := testIssuedCertResource(t, issuer, name, time.Now().Add(-time.Hour))
+				renewed := testIssuedCertResource(t, issuer, name, time.Now())
+				if err := cfg.saveCertResource(ctx, issuer, previous); err != nil {
+					t.Fatal(err)
+				}
+				if err := storage.Store(ctx, StorageKeys.SitePrivateKey(issuer.key, name), renewed.PrivateKeyPEM); err != nil {
+					t.Fatal(err)
+				}
+				wantCalls := 1
+				if saving {
+					wantCalls = 0
+					cfg.Storage = lockHookStorage{storage, func() {
+						if err := storage.Store(ctx, StorageKeys.SiteCert(issuer.key, name), renewed.CertificatePEM); err != nil {
+							t.Error(err)
+						}
+					}}
+				}
+
+				var err error
+				if onDemand {
+					cfg.OnDemand = new(OnDemandConfig)
+					_, err = cfg.getCertDuringHandshake(ctx, &tls.ClientHelloInfo{ServerName: name, Conn: testConn{}}, true)
+				} else {
+					err = cfg.ManageSync(ctx, []string{name})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if certs := cfg.certCache.getAllMatchingCerts(name); len(certs) != 1 {
+					t.Errorf("got %d certificates in the cache, want 1", len(certs))
+				}
+				if issuer.issueCalls != wantCalls {
+					t.Errorf("issued %d certificates, want %d", issuer.issueCalls, wantCalls)
+				}
+			})
+		}
 	}
 }

@@ -199,7 +199,6 @@ type KeyInfo struct {
 // storeTx saves a set of related values and attempts to restore the
 // previous set on a write error. Callers must coordinate concurrent writers.
 // A crash or storage failure during rollback can still leave a partial set.
-// Values that can't be restored are deleted instead.
 func storeTx(ctx context.Context, s Storage, all []keyValue) error {
 	// Snapshot every key before writing. Only a missing key is safe
 	// to delete on rollback. An unreadable key may still hold valid data.
@@ -237,20 +236,10 @@ func storeTx(ctx context.Context, s Storage, all []keyValue) error {
 				continue
 			}
 			var restoreErr error
-			value, existed := previous[key]
-			if existed {
+			if value, existed := previous[key]; existed {
 				restoreErr = s.Store(restoreCtx, key, value)
-				if restoreErr != nil {
-					// This could have been committed despite the error, too.
-					if current, err := s.Load(restoreCtx, key); err == nil && bytes.Equal(current, value) {
-						continue
-					}
-				}
-			}
-			if !existed || restoreErr != nil {
-				// A certificate is obtained again if its assets are incomplete,
-				// but not if it has a key that doesn't belong to it.
-				restoreErr = errors.Join(restoreErr, s.Delete(restoreCtx, key))
+			} else {
+				restoreErr = s.Delete(restoreCtx, key)
 			}
 			if restoreErr != nil {
 				errs = append(errs, fmt.Errorf("restoring %s: %w", key, restoreErr))
