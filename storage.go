@@ -328,10 +328,7 @@ func (keys KeyBuilder) Safe(str string) string {
 	// remove non-word characters before stripping "..", otherwise removed
 	// characters between dots can coalesce into ".."
 	str = safeKeyRE.ReplaceAllLiteralString(str, "")
-	for strings.Contains(str, "..") {
-		str = strings.ReplaceAll(str, "..", "")
-	}
-	return str
+	return strings.ReplaceAll(str, "..", "")
 }
 
 // CleanUpOwnLocks immediately cleans up all
