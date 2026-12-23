@@ -24,12 +24,14 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/mholt/acmez/v3/acme"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ocsp"
+	"golang.org/x/net/idna"
 )
 
 // Certificate is a tls.Certificate with associated metadata tacked on.
@@ -40,7 +42,9 @@ type Certificate struct {
 	tls.Certificate
 
 	// Names lists the subjects used for certificate lookup. By default,
-	// these come from the leaf certificate's SANs, excluding CommonName.
+	// these come from the leaf certificate's SANs, or from its CommonName
+	// if there are none. The first name of a managed certificate is the one
+	// that it is managed for.
 	Names []string
 
 	// Optional; user-provided, and arbitrary.
@@ -313,14 +317,22 @@ func (cfg *Config) loadManagedCertificate(ctx context.Context, domain string, st
 	if err != nil {
 		return Certificate{}, err
 	}
-	return cfg.managedCertificateFromResource(ctx, certRes)
+	return cfg.managedCertificateFromResource(ctx, domain, certRes)
 }
 
-func (cfg *Config) managedCertificateFromResource(ctx context.Context, certRes CertificateResource) (Certificate, error) {
+func (cfg *Config) managedCertificateFromResource(ctx context.Context, domain string, certRes CertificateResource) (Certificate, error) {
 	cert, err := cfg.makeCertificateWithOCSP(ctx, certRes.CertificatePEM, certRes.PrivateKeyPEM)
 	if err != nil {
 		// the assets were all there, they just don't make a certificate
 		return cert, fmt.Errorf("%w: %w", errUnusableCert, err)
+	}
+	// Maintenance uses the first name to find the certificate in storage,
+	// but issuers can add other names and return them in any order.
+	if name, err := idna.ToASCII(normalizedName(domain)); err == nil {
+		if i := slices.Index(cert.Names, name); i > 0 {
+			copy(cert.Names[1:i+1], cert.Names[:i])
+			cert.Names[0] = name
+		}
 	}
 	cert.managed = true
 	cert.issuerKey = certRes.issuerKey
@@ -549,10 +561,12 @@ func fillCertFromLeaf(cert *Certificate, tlsCert tls.Certificate) error {
 		cert.Names = append(cert.Names, u.String())
 	}
 	if len(cert.Names) == 0 {
-		if leaf.Subject.CommonName != "" {
-			return fmt.Errorf("certificate has only a CommonName and requires a subject alternative name")
+		// Clients have ignored CommonName for a long time, but such certificates
+		// still work for those that don't verify the name, like some proxies.
+		if leaf.Subject.CommonName == "" {
+			return fmt.Errorf("certificate has no names")
 		}
-		return fmt.Errorf("certificate has no SANs")
+		cert.Names = []string{strings.ToLower(leaf.Subject.CommonName)}
 	}
 
 	cert.hash = hashCertificateChain(cert.Certificate.Certificate)
