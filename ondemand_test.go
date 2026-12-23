@@ -29,7 +29,7 @@ import (
 	"golang.org/x/crypto/ocsp"
 )
 
-func TestOnDemandDecideBeforeIssuing(t *testing.T) {
+func TestOnDemandDecideAfterStorageLoad(t *testing.T) {
 	const name = "site.example.com"
 	denied := errors.New("permission unavailable")
 	for _, tc := range []struct {
@@ -58,7 +58,7 @@ func TestOnDemandDecideBeforeIssuing(t *testing.T) {
 			calls := 0
 			var policy DecisionPolicy
 			if tc.first {
-				policy = DecideBeforeIssuing
+				policy = DecideAfterStorageLoad
 			}
 			cfg.OnDemand = &OnDemandConfig{DecisionPolicy: policy, DecisionFunc: func(_ context.Context, s string) error {
 				calls++
@@ -85,9 +85,9 @@ func TestOnDemandDecideBeforeIssuing(t *testing.T) {
 	}
 }
 
-func TestOnDemandDecideBeforeIssuingRestrictions(t *testing.T) {
+func TestOnDemandDecideAfterStorageLoadRestrictions(t *testing.T) {
 	cfg, _, storage, _ := testLocalCacheConfig(t)
-	cfg.OnDemand = &OnDemandConfig{DecisionPolicy: DecideBeforeIssuing, hostAllowlist: map[string]struct{}{"allowed.example.com": {}}}
+	cfg.OnDemand = &OnDemandConfig{DecisionPolicy: DecideAfterStorageLoad, hostAllowlist: map[string]struct{}{"allowed.example.com": {}}}
 	for _, name := range []string{"denied.example.com", ".example.com"} {
 		if _, err := cfg.getCertDuringHandshake(t.Context(), &tls.ClientHelloInfo{ServerName: name}, true); err == nil || len(storage.calls) != 0 {
 			t.Fatalf("%s: err=%v storage calls=%v", name, err, storage.calls)
@@ -95,7 +95,7 @@ func TestOnDemandDecideBeforeIssuingRestrictions(t *testing.T) {
 	}
 }
 
-func TestOnDemandDecideBeforeIssuingMissingAssets(t *testing.T) {
+func TestOnDemandDecideAfterStorageLoadMissingAssets(t *testing.T) {
 	cfg, issuer, _, _ := testLocalCacheConfig(t)
 	cfg.DisableARI = true
 	const name = "expired.example.com"
@@ -105,7 +105,7 @@ func TestOnDemandDecideBeforeIssuingMissingAssets(t *testing.T) {
 		t.Fatal(err)
 	}
 	denied := errors.New("denied")
-	for _, policy := range []DecisionPolicy{"", DecideBeforeLoading, DecideBeforeIssuing} {
+	for _, policy := range []DecisionPolicy{"", DecideBeforeStorageLoad, DecideAfterStorageLoad} {
 		cfg.OnDemand = &OnDemandConfig{DecisionPolicy: policy, DecisionFunc: func(context.Context, string) error { return denied }}
 		if _, err := cfg.handshakeMaintenance(t.Context(), &tls.ClientHelloInfo{ServerName: name, Conn: testConn{}}, cert); !errors.Is(err, denied) {
 			t.Fatalf("policy %q: expected refusal to replace missing assets, got %v", policy, err)
@@ -115,7 +115,7 @@ func TestOnDemandDecideBeforeIssuingMissingAssets(t *testing.T) {
 
 // If renewal is denied, a usable certificate should stay in the cache instead
 // of being loaded again with every handshake, but a revoked one must not be served.
-func TestOnDemandDecideBeforeIssuingRenewalDenied(t *testing.T) {
+func TestOnDemandDecideAfterStorageLoadRenewalDenied(t *testing.T) {
 	const name = "due.example.com"
 	denied := errors.New("denied")
 	hello := &tls.ClientHelloInfo{ServerName: name, Conn: testConn{}}
@@ -128,7 +128,7 @@ func TestOnDemandDecideBeforeIssuingRenewalDenied(t *testing.T) {
 			cfg.DisableARI = true
 			saveTestCertResource(t, cfg, issuer, name, time.Now().Add(-80*24*time.Hour))
 			calls := 0
-			cfg.OnDemand = &OnDemandConfig{DecisionPolicy: DecideBeforeIssuing, DecisionFunc: func(context.Context, string) error {
+			cfg.OnDemand = &OnDemandConfig{DecisionPolicy: DecideAfterStorageLoad, DecisionFunc: func(context.Context, string) error {
 				calls++
 				return denied
 			}}
@@ -152,7 +152,7 @@ func TestOnDemandDecideBeforeIssuingRenewalDenied(t *testing.T) {
 	t.Run("revoked", func(t *testing.T) {
 		cfg, issuer, _, _ := testLocalCacheConfig(t)
 		cfg.DisableARI = true
-		cfg.OnDemand = &OnDemandConfig{DecisionPolicy: DecideBeforeIssuing, DecisionFunc: func(context.Context, string) error { return denied }}
+		cfg.OnDemand = &OnDemandConfig{DecisionPolicy: DecideAfterStorageLoad, DecisionFunc: func(context.Context, string) error { return denied }}
 		saveRevokedCertResource(t, cfg, issuer, name)
 		for i := range 2 {
 			cert, err := cfg.getCertDuringHandshake(t.Context(), hello, true)
@@ -217,14 +217,14 @@ func (s *gatedLoadStorage) Load(ctx context.Context, key string) ([]byte, error)
 	return s.Storage.Load(ctx, key)
 }
 
-func TestOnDemandDecideBeforeIssuingConcurrent(t *testing.T) {
+func TestOnDemandDecideAfterStorageLoadConcurrent(t *testing.T) {
 	const name = "concurrent.example.com"
 	cfg, _, storage, _ := testLocalCacheConfig(t)
 	cfg.DisableARI = true
 	miss := errors.New("denied after storage miss")
 	denied := errors.New("denied")
 	deny := func(context.Context, string) error { return denied }
-	cfg.OnDemand = &OnDemandConfig{DecisionPolicy: DecideBeforeIssuing, DecisionFunc: func(context.Context, string) error { return miss }}
+	cfg.OnDemand = &OnDemandConfig{DecisionPolicy: DecideAfterStorageLoad, DecisionFunc: func(context.Context, string) error { return miss }}
 	other, _, _, _ := testLocalCacheConfig(t)
 	other.OnDemand = &OnDemandConfig{DecisionFunc: deny}
 

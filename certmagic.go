@@ -276,7 +276,7 @@ type OnDemandConfig struct {
 	DecisionFunc func(ctx context.Context, name string) error
 
 	// When to call DecisionFunc.
-	// Default: DecideBeforeLoading.
+	// Default: DecideBeforeStorageLoad.
 	DecisionPolicy DecisionPolicy
 
 	// Sources for getting new, unmanaged certificates.
@@ -379,16 +379,17 @@ type KeyGenerator interface {
 type DecisionPolicy string
 
 const (
-	// DecideBeforeLoading calls DecisionFunc before loading
+	// DecideBeforeStorageLoad calls DecisionFunc before loading
 	// a certificate from storage, obtaining or renewing it.
-	DecideBeforeLoading DecisionPolicy = "before_loading"
+	DecideBeforeStorageLoad DecisionPolicy = "before_storage_load"
 
-	// DecideBeforeIssuing calls DecisionFunc only before
-	// obtaining or renewing a certificate. Existing ones,
-	// including wildcards, are loaded from storage and served
-	// even if DecisionFunc would deny them, and storage has
-	// to handle lookups for arbitrary server names.
-	DecideBeforeIssuing DecisionPolicy = "before_issuing"
+	// DecideAfterStorageLoad calls DecisionFunc only if storage
+	// doesn't have a certificate that can be used as it is, so
+	// before obtaining or renewing one. Existing certificates,
+	// including wildcards, are served even if DecisionFunc would
+	// deny them, and storage has to handle lookups for arbitrary
+	// server names.
+	DecideAfterStorageLoad DecisionPolicy = "after_storage_load"
 )
 
 // IssuerPolicy is a type that enumerates how to

@@ -575,7 +575,7 @@ func (cfg *Config) optionalMaintenance(ctx context.Context, log *zap.Logger, cer
 // loadsWithoutDecision returns true if on-demand certificates
 // may be loaded from storage without calling DecisionFunc.
 func (cfg *Config) loadsWithoutDecision() bool {
-	return cfg.OnDemand != nil && cfg.OnDemand.DecisionPolicy == DecideBeforeIssuing
+	return cfg.OnDemand != nil && cfg.OnDemand.DecisionPolicy == DecideAfterStorageLoad
 }
 
 // checkOnDemandPermission checks the name before a storage lookup (forLoad)
