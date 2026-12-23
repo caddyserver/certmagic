@@ -39,6 +39,7 @@ type renewalIssuer struct {
 	calls       int
 	fail        error
 	beforeIssue func()
+	extraNames  []string // additional SANs, before the requested ones
 }
 
 func (i *renewalIssuer) IssuerKey() string { return i.id }
@@ -53,7 +54,7 @@ func (i *renewalIssuer) Issue(_ context.Context, csr *x509.CertificateRequest) (
 	}
 	leaf := &x509.Certificate{
 		SerialNumber: big.NewInt(int64(i.calls)),
-		DNSNames:     csr.DNSNames,
+		DNSNames:     append(i.extraNames[:len(i.extraNames):len(i.extraNames)], csr.DNSNames...),
 		NotBefore:    time.Now().Add(-time.Minute),
 		NotAfter:     time.Now().Add(90 * 24 * time.Hour),
 	}
@@ -206,6 +207,20 @@ func TestRenewManagedCertificateMissingInStorage(t *testing.T) {
 	}
 	if issuer.calls != 1 {
 		t.Errorf("a new certificate was obtained")
+	}
+}
+
+// The managed name must also come first here if the issuer adds others.
+func TestRenewManagedCertificateNameOrder(t *testing.T) {
+	const name = "www.example.com"
+	cfg, issuer := newRenewalTest(t, name)
+	issuer.extraNames = []string{"example.com"}
+	cert, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cert.Names) != 2 || cert.Names[0] != name {
+		t.Errorf("got names %v, want %s first", cert.Names, name)
 	}
 }
 

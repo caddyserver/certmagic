@@ -1156,7 +1156,7 @@ func (cfg *Config) renewStoredCert(ctx context.Context, name string, force, retr
 		if live != nil {
 			// Prepare the exact result before saving. A lookup by name after
 			// saving can select an older certificate from another issuer.
-			live.cert, err = cfg.managedCertificateFromResource(ctx, newCertRes)
+			live.cert, err = cfg.managedCertificateFromResource(ctx, name, newCertRes)
 			if err != nil {
 				return err
 			}

@@ -317,10 +317,10 @@ func (cfg *Config) loadManagedCertificate(ctx context.Context, domain string, st
 	if err != nil {
 		return Certificate{}, err
 	}
-	return cfg.managedCertificateFromResource(ctx, certRes)
+	return cfg.managedCertificateFromResource(ctx, domain, certRes)
 }
 
-func (cfg *Config) managedCertificateFromResource(ctx context.Context, certRes CertificateResource) (Certificate, error) {
+func (cfg *Config) managedCertificateFromResource(ctx context.Context, domain string, certRes CertificateResource) (Certificate, error) {
 	cert, err := cfg.makeCertificateWithOCSP(ctx, certRes.CertificatePEM, certRes.PrivateKeyPEM)
 	if err != nil {
 		// the assets were all there, they just don't make a certificate
