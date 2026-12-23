@@ -589,7 +589,9 @@ certmagic.Default.Storage = &certmagic.FileStorage{
 }
 ```
 
-On local filesystems the kernel keeps the lock while a process is paused and releases it when the last open reference closes, including on process exit. A hung process can therefore block other users until it exits. Each lock name leaves a small, empty `.flock` file in the locks directory, even if no certificate could be obtained for it, so on-demand TLS should restrict which names are allowed. Removing or replacing these files while clients are active, for example by restoring a backup, can let two processes lock different files for the same name. Run all processes as the same user, since others may not be able to open existing lock files.
+These have no timestamp and never become stale. On local filesystems, the kernel releases them when the process exits, even if it crashes. Until then, nobody else can get the lock, even if the process is paused or hangs. With the default locks, others would take over from a paused process after about 10 seconds, and both could write at the same time once it resumes.
+
+Each lock name leaves a small, empty `.flock` file in the locks directory, even if no certificate could be obtained for it, so on-demand TLS should restrict which names are allowed. Removing or replacing these files while clients are active, for example by restoring a backup, can let two processes lock different files for the same name. Run all processes as the same user, since others may not be able to open existing lock files.
 
 **Stop every user of the storage before switching modes.** The two protocols do not coordinate. Keep the default for mixed Windows and Unix deployments. Unsupported platforms return an error when native locking is requested. There is no automatic fallback.
 
