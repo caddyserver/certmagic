@@ -411,6 +411,20 @@ This example uses `crypto/ecdsa`, `crypto/elliptic`, `crypto/sha256`, `crypto/x5
 CertMagic checks the schedule during regular maintenance or, for on-demand certificates, when a client connects. Idle names may rotate later. ARI and expiration can still trigger earlier renewal. The spread is approximate. A start more than three days in the past makes all remaining P-256 certificates eligible immediately.
 
 
+### Customizing certificate requests
+
+An issuer can implement `certmagic.CSRCustomizer` to request additional subject fields or extensions. For example, a private CA might require an organizational unit on a client certificate.
+
+```go
+func (iss *PrivateIssuer) CustomizeCSR(ctx context.Context, csr *x509.CertificateRequest) error {
+	csr.Subject.OrganizationalUnit = []string{"Operations"}
+	return nil
+}
+```
+
+CertMagic calls this method after the issuer's precheck on both issuance and renewal, including background renewals, and then signs the request. It already has the managed name as SAN, and the Must-Staple extension if enabled. Both must be kept as they are, without adding other names, otherwise this issuer is skipped. Append to `ExtraExtensions` to add extensions, instead of replacing it. Other issuers receive their own requests without these customizations.
+
+
 ### Wildcard certificates
 
 At time of writing (December 2018), Let's Encrypt only issues wildcard certificates with the DNS challenge. You can easily enable the DNS challenge with CertMagic for numerous providers (see the relevant section in the docs).
