@@ -330,7 +330,7 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 	// strategy for obtaining certificate during handshake.
 	// A permission-first handshake must not inherit a storage-first result
 	// from a concurrent handshake for the same name (e.g. during reload).
-	key := certLoadKey{name: name, loadBeforeDecision: cfg.OnDemand != nil && cfg.OnDemand.LoadBeforeDecision}
+	key := certLoadKey{name: name, loadsWithoutDecision: cfg.loadsWithoutDecision()}
 	certLoadWaitChansMu.Lock()
 	waiter, ok := certLoadWaitChans[key]
 	if ok {
@@ -430,7 +430,7 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 			zap.Error(err))
 		if cfg.OnDemand != nil {
 			// By this point, we need to ask the CA for a certificate
-			if cfg.OnDemand.LoadBeforeDecision {
+			if cfg.loadsWithoutDecision() {
 				if err := cfg.checkOnDemandPermission(ctx, name, false); err != nil {
 					return Certificate{}, fmt.Errorf("certificate is not allowed for server name %s: %w", name, err)
 				}
@@ -519,8 +519,8 @@ func (cfg *Config) loadCertFromStorage(ctx context.Context, logger *zap.Logger, 
 		zap.Bool("managed", loadedCert.managed),
 		zap.Time("expiration", expiresAt(loadedCert.Leaf)),
 		zap.String("hash", loadedCert.hash))
-	loadBeforeDecision := cfg.OnDemand != nil && cfg.OnDemand.LoadBeforeDecision
-	if loadBeforeDecision && certShouldBeForceRenewed(loadedCert) {
+	loadsWithoutDecision := cfg.loadsWithoutDecision()
+	if loadsWithoutDecision && certShouldBeForceRenewed(loadedCert) {
 		// Maintenance would serve it while asking permission to replace it in
 		// the background. If denied, that would repeat with every handshake.
 		if err := cfg.checkOnDemandPermission(ctx, name, false); err != nil {
@@ -532,7 +532,7 @@ func (cfg *Config) loadCertFromStorage(ctx context.Context, logger *zap.Logger, 
 	}
 	maintained, err := cfg.handshakeMaintenance(ctx, hello, loadedCert)
 	if err != nil {
-		if loadBeforeDecision {
+		if loadsWithoutDecision {
 			if !loadedCert.Expired() && !certShouldBeForceRenewed(loadedCert) {
 				logger.Error("maintaining newly-loaded certificate; serving it anyway",
 					zap.String("server_name", name),
@@ -572,6 +572,12 @@ func (cfg *Config) optionalMaintenance(ctx context.Context, log *zap.Logger, cer
 	return cert, nil
 }
 
+// loadsWithoutDecision returns true if on-demand certificates
+// may be loaded from storage without calling DecisionFunc.
+func (cfg *Config) loadsWithoutDecision() bool {
+	return cfg.OnDemand != nil && cfg.OnDemand.DecisionPolicy == DecideBeforeIssuing
+}
+
 // checkOnDemandPermission checks the name before a storage lookup (forLoad)
 // or before obtaining or renewing an on-demand certificate.
 func (cfg *Config) checkOnDemandPermission(ctx context.Context, name string, forLoad bool) error {
@@ -583,7 +589,7 @@ func (cfg *Config) checkOnDemandPermission(ctx context.Context, name string, for
 	}
 	if cfg.OnDemand != nil {
 		if cfg.OnDemand.DecisionFunc != nil {
-			if forLoad && cfg.OnDemand.LoadBeforeDecision {
+			if forLoad && cfg.loadsWithoutDecision() {
 				return nil
 			}
 			if err := cfg.OnDemand.DecisionFunc(ctx, name); err != nil {
@@ -891,7 +897,7 @@ func (cfg *Config) renewDynamicCertificate(ctx context.Context, hello *tls.Clien
 		if err != nil {
 			// if not, remove from cache (it will be deleted from storage later),
 			// unless the next handshake would only load it from storage again
-			if !cfg.OnDemand.LoadBeforeDecision || timeLeft <= 0 || revoked {
+			if !cfg.loadsWithoutDecision() || timeLeft <= 0 || revoked {
 				cfg.certCache.mu.Lock()
 				cfg.certCache.removeCertificate(currentCert)
 				cfg.certCache.mu.Unlock()
@@ -1091,8 +1097,8 @@ var (
 )
 
 type certLoadKey struct {
-	name               string
-	loadBeforeDecision bool
+	name                 string
+	loadsWithoutDecision bool
 }
 
 // certLoadWaiter coordinates concurrent certificate loading for the same name.

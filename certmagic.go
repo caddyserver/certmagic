@@ -266,20 +266,18 @@ func ManageAsync(ctx context.Context, domainNames []string) error {
 // specify your own DecisionFunc.
 type OnDemandConfig struct {
 	// If set, this function will be called to determine
-	// whether a certificate can be loaded, obtained or renewed
-	// for the given name. If an error is returned, the
+	// whether a certificate can be obtained or renewed
+	// for the given name and, depending on DecisionPolicy,
+	// loaded from storage. If an error is returned, the
 	// request will be denied. IDNs will be given as
 	// punycode. To distinguish an explicit policy denial
 	// from a failure to evaluate the policy, return or
 	// wrap ErrCertDenied for the denial.
 	DecisionFunc func(ctx context.Context, name string) error
 
-	// LoadBeforeDecision allows a stored certificate (including a wildcard)
-	// to be loaded without consulting DecisionFunc. Obtaining or renewing
-	// a certificate still requires permission. Enable this only if serving
-	// existing certificates without permission is acceptable and storage
-	// can handle lookups for arbitrary server names.
-	LoadBeforeDecision bool
+	// When to call DecisionFunc.
+	// Default: DecideBeforeLoading.
+	DecisionPolicy DecisionPolicy
 
 	// Sources for getting new, unmanaged certificates.
 	// They will be invoked only during TLS handshakes
@@ -375,6 +373,23 @@ type KeyGenerator interface {
 	// public key.
 	GenerateKey() (crypto.PrivateKey, error)
 }
+
+// DecisionPolicy is a type that enumerates when
+// the DecisionFunc of on-demand TLS is called.
+type DecisionPolicy string
+
+const (
+	// DecideBeforeLoading calls DecisionFunc before loading
+	// a certificate from storage, obtaining or renewing it.
+	DecideBeforeLoading DecisionPolicy = "before_loading"
+
+	// DecideBeforeIssuing calls DecisionFunc only before
+	// obtaining or renewing a certificate. Existing ones,
+	// including wildcards, are loaded from storage and served
+	// even if DecisionFunc would deny them, and storage has
+	// to handle lookups for arbitrary server names.
+	DecideBeforeIssuing DecisionPolicy = "before_issuing"
+)
 
 // IssuerPolicy is a type that enumerates how to
 // choose which issuer to use. EXPERIMENTAL and

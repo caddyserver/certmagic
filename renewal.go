@@ -55,7 +55,7 @@ func (cfg *Config) RenewManagedCertificate(ctx context.Context, name string, opt
 		return Certificate{}, err
 	}
 	// without on-demand TLS, only check the name; otherwise, the DecisionFunc
-	// is always needed, since LoadBeforeDecision is only about loading
+	// is always needed, whatever the DecisionPolicy
 	if err := cfg.checkOnDemandPermission(ctx, name, cfg.OnDemand == nil); err != nil {
 		return Certificate{}, err
 	}
