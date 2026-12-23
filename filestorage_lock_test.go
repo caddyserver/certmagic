@@ -151,3 +151,49 @@ func TestFileStorageLockReadError(t *testing.T) {
 		t.Fatalf("lock directory no longer present: %v", err)
 	}
 }
+
+// After releasing a lock, we must not refresh the lock file of
+// another process, or the lock is stuck if that process crashes.
+func TestFileStorageLockRefreshOnlyOwn(t *testing.T) {
+	const name = "test"
+	s := &FileStorage{Path: t.TempDir()}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		// our own lock is kept fresh
+		if err := s.Lock(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(4 * lockFreshnessInterval)
+		if ok, err := s.TryLock(ctx, name); ok || err != nil {
+			t.Fatalf("lock while held = %v, %v", ok, err)
+		}
+		if err := s.Unlock(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+
+		// another process takes the lock before our
+		// refresh goroutine notices, and then crashes
+		time.Sleep(time.Millisecond)
+		now := time.Now()
+		b, err := json.Marshal(lockMeta{Created: now, Updated: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(s.lockFilename(name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Lock(ctx, name); err != nil {
+			t.Fatalf("lock of crashed process did not become stale: %v", err)
+		}
+		if waited := time.Since(now); waited < 2*lockFreshnessInterval {
+			t.Errorf("took over a fresh lock after %v", waited)
+		}
+		if err := s.Unlock(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+		// let the refresh goroutine exit before leaving virtual time
+		time.Sleep(2 * lockFreshnessInterval)
+	})
+}

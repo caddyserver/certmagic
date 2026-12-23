@@ -312,24 +312,28 @@ func fileLockIsStale(meta lockMeta) bool {
 // identified by filename. A successfully created
 // lockfile should be removed with removeLockfile.
 func createLockfile(filename string) error {
-	err := atomicallyCreateFile(filename, true)
+	created := time.Now()
+	err := atomicallyCreateFile(filename, &lockMeta{Created: created, Updated: created})
 	if err != nil {
 		return err
 	}
 
-	go keepLockfileFresh(filename)
+	go keepLockfileFresh(filename, created)
 
 	return nil
 }
 
 // keepLockfileFresh continuously updates the lock file
 // at filename with the current timestamp. It stops
-// when the file disappears (happy path = lock released),
-// or when there is an error at any point. Since it polls
+// when the file disappears (happy path = lock released)
+// or was created at a different time (lock released and
+// acquired again, maybe by another process that relies
+// on it becoming stale if it crashes), or when there is
+// an error at any point. Since it polls
 // every lockFreshnessInterval, this function might
 // not terminate until up to lockFreshnessInterval after
 // the lock is released.
-func keepLockfileFresh(filename string) {
+func keepLockfileFresh(filename string, created time.Time) {
 	defer func() {
 		if err := recover(); err != nil {
 			buf := make([]byte, stackTraceBufferSize)
@@ -340,7 +344,7 @@ func keepLockfileFresh(filename string) {
 
 	for {
 		time.Sleep(lockFreshnessInterval)
-		done, err := updateLockfileFreshness(filename)
+		done, err := updateLockfileFreshness(filename, created)
 		if err != nil {
 			defaultLogger.Sugar().Errorf("Keeping lock file fresh: %v - terminating lock maintenance (lockfile: %s)", err, filename)
 			return
@@ -352,9 +356,10 @@ func keepLockfileFresh(filename string) {
 }
 
 // updateLockfileFreshness updates the lock file at filename
-// with the current timestamp. It returns true if the parent
-// loop can terminate (i.e. no more need to update the lock).
-func updateLockfileFreshness(filename string) (bool, error) {
+// with the current timestamp if it is the one that was created
+// at the given time. It returns true if the parent loop can
+// terminate (i.e. no more need to update the lock).
+func updateLockfileFreshness(filename string, created time.Time) (bool, error) {
 	f, err := os.OpenFile(filename, os.O_RDWR, 0644)
 	if os.IsNotExist(err) {
 		return true, nil // lock released
@@ -374,6 +379,10 @@ func updateLockfileFreshness(filename string) (bool, error) {
 		// see issue #232: this can error if the file is empty,
 		// which happens sometimes when the disk is REALLY slow
 		return true, err
+	}
+
+	if !meta.Created.Equal(created) {
+		return true, nil // someone else's lock
 	}
 
 	// truncate file and reset I/O offset to beginning
@@ -398,8 +407,9 @@ func updateLockfileFreshness(filename string) (bool, error) {
 }
 
 // atomicallyCreateFile atomically creates the file
-// identified by filename if it doesn't already exist.
-func atomicallyCreateFile(filename string, writeLockInfo bool) error {
+// identified by filename if it doesn't already exist,
+// and writes the lock info to it, if any.
+func atomicallyCreateFile(filename string, lockInfo *lockMeta) error {
 	// no need to check this error, we only really care about the file creation error
 	_ = os.MkdirAll(filepath.Dir(filename), 0700)
 	f, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0644)
@@ -407,13 +417,8 @@ func atomicallyCreateFile(filename string, writeLockInfo bool) error {
 		return err
 	}
 	defer f.Close()
-	if writeLockInfo {
-		now := time.Now()
-		meta := lockMeta{
-			Created: now,
-			Updated: now,
-		}
-		if err := json.NewEncoder(f).Encode(meta); err != nil {
+	if lockInfo != nil {
+		if err := json.NewEncoder(f).Encode(lockInfo); err != nil {
 			return err
 		}
 		// see https://github.com/caddyserver/caddy/issues/3954
