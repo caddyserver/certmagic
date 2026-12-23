@@ -17,49 +17,47 @@ package certmagic
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"path"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/mholt/acmez/v3/acme"
-	"go.uber.org/zap"
 	"golang.org/x/crypto/ocsp"
 )
 
-// maintainAssets is a permanently-blocking function
-// that loops indefinitely and, on a regular schedule, checks
-// certificates for expiration and initiates a renewal of certs
-// that are expiring soon. It also updates OCSP stapling. It
-// should only be called once per cache. Panics are recovered,
-// and if panicCount < 10, the function is called recursively,
-// incrementing panicCount each time. Initial invocation should
-// start panicCount at 0.
-func (certCache *Cache) maintainAssets(panicCount int) {
-	log := certCache.logger.Named("maintenance")
-	log = log.With(zap.String("cache", fmt.Sprintf("%p", certCache)))
+func (m *Manager) maintainAssets(panicCount int) {
+	log := m.loggerOrDefault().With(slog.String("component", "maintenance"))
 
 	defer func() {
 		if err := recover(); err != nil {
 			buf := make([]byte, stackTraceBufferSize)
 			buf = buf[:runtime.Stack(buf, false)]
-			log.Error("panic", zap.Any("error", err), zap.ByteString("stack", buf))
+			log.Error("panic in maintenance loop", slog.Any("panic", err), slog.String("stack", string(buf)))
 			if panicCount < 10 {
-				certCache.maintainAssets(panicCount + 1)
+				m.maintainAssets(panicCount + 1)
 			}
 		}
 	}()
 
-	certCache.optionsMu.RLock()
-	renewalTicker := time.NewTicker(certCache.options.RenewCheckInterval)
-	ocspTicker := time.NewTicker(certCache.options.OCSPCheckInterval)
-	certCache.optionsMu.RUnlock()
+	m.optsMu.RLock()
+	renewInterval := m.renewCheckInterval
+	ocspInterval := m.ocspCheckInterval
+	m.optsMu.RUnlock()
+
+	renewalTicker := time.NewTicker(renewInterval)
+	ocspTicker := time.NewTicker(ocspInterval)
+	defer renewalTicker.Stop()
+	defer ocspTicker.Stop()
 
 	log.Info("started background certificate maintenance")
 
@@ -69,392 +67,488 @@ func (certCache *Cache) maintainAssets(panicCount int) {
 	for {
 		select {
 		case <-renewalTicker.C:
-			err := certCache.RenewManagedCertificates(ctx)
-			if err != nil {
-				log.Error("renewing managed certificates", zap.Error(err))
+			if err := m.RenewManagedCertificates(ctx); err != nil {
+				log.Error("renewing managed certificates", slog.Any("error", err))
 			}
 		case <-ocspTicker.C:
-			certCache.updateOCSPStaples(ctx)
-		case <-certCache.stopChan:
-			renewalTicker.Stop()
-			ocspTicker.Stop()
+			m.updateOCSPStaples(ctx)
+		case <-m.stopChan:
 			log.Info("stopped background certificate maintenance")
-			close(certCache.doneChan)
+			close(m.doneChan)
 			return
 		}
 	}
 }
 
-// RenewManagedCertificates renews managed certificates,
-// including ones loaded on-demand. Note that this is done
-// automatically on a regular basis; normally you will not
-// need to call this. This method assumes non-interactive
-// mode (i.e. operating in the background).
-func (certCache *Cache) RenewManagedCertificates(ctx context.Context) error {
-	log := certCache.logger.Named("maintenance")
+// RenewManagedCertificates runs one maintenance pass over all cached managed
+// certificates: refreshes ARI, polls deferred optional alternate chains (MTCs),
+// reloads certificates already renewed in storage by cluster peers, and queues
+// renewals for certificates that are due.
+//
+// Crucially, PolicyForSubject is ALWAYS invoked outside cache locks.
+func (m *Manager) RenewManagedCertificates(ctx context.Context) error {
+	log := m.loggerOrDefault().With(slog.String("component", "maintenance"))
 
-	// configs will hold a map of certificate hash to the config
-	// to use when managing that certificate
-	configs := make(map[string]*Config)
+	// Snapshot cached managed certificates under a brief read lock.
+	var managedCerts []Certificate
+	var deleteQueue certList
+	m.cacheMu.RLock()
+	for certKey, cert := range m.cache {
+		if !cert.managed {
+			continue
+		}
+		if len(cert.Names) == 0 {
+			log.Warn("certificate has no names; removing from cache", slog.String("cert_key", certKey))
+			deleteQueue = append(deleteQueue, cert)
+			continue
+		}
+		managedCerts = append(managedCerts, cert)
+	}
+	m.cacheMu.RUnlock()
 
-	// we use the queues for a very important reason: to do any and all
-	// operations that could require an exclusive write lock outside
-	// of the read lock! otherwise we get a deadlock, yikes. in other
-	// words, our first iteration through the certificate cache does NOT
-	// perform any operations--only queues them--so that more fine-grained
-	// write locks may be obtained during the actual operations.
-	var renewQueue, reloadQueue, deleteQueue, ariQueue certList
+	type certCtx struct {
+		cert   Certificate
+		policy *Policy
+		spec   resolvedCertSpec
+	}
 
-	// scan under a read lock that is always released, even if a config callback panics
-	func() {
-		certCache.mu.RLock()
-		defer certCache.mu.RUnlock()
-		for certKey, cert := range certCache.cache {
-			if !cert.managed {
-				continue
-			}
+	var renewQueue, reloadQueue, ariQueue, altQueue []certCtx
+	seenRenew := make(map[string]struct{})
+	addRenew := func(item certCtx) {
+		if _, ok := seenRenew[item.cert.hash]; ok {
+			return
+		}
+		seenRenew[item.cert.hash] = struct{}{}
+		renewQueue = append(renewQueue, item)
+	}
 
-			// the list of names on this cert should never be empty... programmer error?
-			if len(cert.Names) == 0 {
-				log.Warn("certificate has no names; removing from cache", zap.String("cert_key", certKey))
-				deleteQueue = append(deleteQueue, cert)
-				continue
-			}
+	now := time.Now()
+	for _, cert := range managedCerts {
+		p, err := m.policyFor(ctx, cert.Names[0])
+		if err != nil {
+			log.Error("unable to resolve policy to manage certificate",
+				slog.Any("identifiers", cert.Names),
+				slog.Any("error", err))
+			continue
+		}
+		if p.OnDemand != nil {
+			continue
+		}
+		spec := m.specForCert(ctx, p, cert)
+		item := certCtx{cert: cert, policy: p, spec: spec}
 
-			// get the config associated with this certificate
-			cfg, err := certCache.getConfig(cert)
+		if !p.DisableARI && cert.ari.NeedsRefresh() {
+			ariQueue = append(ariQueue, item)
+		}
+
+		if hasDuePendingAlternate(cert.pendingAlternates, now) {
+			altQueue = append(altQueue, item)
+		}
+
+		if m.certNeedsRenewal(p, cert.Chain(), cert.ari, true) {
+			storedNeedsRenew, err := m.managedCertInStorageNeedsRenewal(ctx, p, spec, cert)
 			if err != nil {
-				log.Error("unable to get configuration to manage certificate; unable to renew",
-					zap.Strings("identifiers", cert.Names),
-					zap.Error(err))
+				log.Warn("error checking whether stored certificate needs renewal",
+					slog.Any("identifiers", cert.Names),
+					slog.Any("error", err))
+			} else if !storedNeedsRenew {
+				reloadQueue = append(reloadQueue, item)
 				continue
 			}
-			if cfg.OnDemand != nil {
-				continue
-			}
-
-			// ACME-specific: see if if ACME Renewal Info (ARI) window needs refreshing
-			if !cfg.DisableARI && cert.ari.NeedsRefresh() {
-				configs[cert.hash] = cfg
-				ariQueue = append(ariQueue, cert)
-			}
-
-			// if time is up or expires soon, we need to try to renew it
-			if cert.NeedsRenewal(cfg) {
-				configs[cert.hash] = cfg
-
-				// see if the certificate in storage has already been renewed, possibly by another
-				// instance that didn't coordinate with this one; if so, just load it (this
-				// might happen if another instance already renewed it - kinda sloppy but checking disk
-				// first is a simple way to possibly drastically reduce rate limit problems)
-				storedCertNeedsRenew, err := cfg.managedCertInStorageNeedsRenewal(ctx, cert)
-				if err != nil {
-					// hmm, weird, but not a big deal, maybe it was deleted or something
-					log.Warn("error checking whether stored certificate needs renewal",
-						zap.Strings("identifiers", cert.Names),
-						zap.Error(err))
-				} else if !storedCertNeedsRenew {
-					// if the certificate does NOT need renewal and there was no error, then we
-					// are good to just reload the certificate from storage instead of repeating
-					// a likely-unnecessary renewal procedure
-					reloadQueue = append(reloadQueue, cert)
-					continue
-				}
-
-				// the certificate in storage has not been renewed yet, so we will do it
-				// NOTE: It is super-important to note that the TLS-ALPN challenge requires
-				// a write lock on the cache in order to complete its challenge, so it is extra
-				// vital that this renew operation does not happen inside our read lock!
-				renewQueue.insert(cert)
-			}
-		}
-	}()
-
-	// Update ARI, and then for any certs where the ARI window changed,
-	// be sure to queue them for renewal if necessary
-	for _, cert := range ariQueue {
-		cfg := configs[cert.hash]
-		cert, changed, err := cfg.updateARI(ctx, cert, log)
-		if err != nil {
-			log.Error("updating ARI", zap.Error(err))
-		}
-		if changed && cert.NeedsRenewal(cfg) {
-			// it's theoretically possible that another instance already got the memo
-			// on the changed ARI and even renewed the cert already, and thus doing it
-			// here is wasteful, but I have never heard of this happening in reality,
-			// so to save some cycles for now I think we'll just queue it for renewal
-			// (notice how we use 'insert' to avoid duplicates, in case it was already
-			// scheduled for renewal anyway)
-			renewQueue.insert(cert)
+			addRenew(item)
 		}
 	}
 
-	// Reload certificates that merely need to be updated in memory
-	for _, oldCert := range reloadQueue {
-		timeLeft := expiresAt(oldCert.Leaf).Sub(time.Now().UTC())
-		log.Info("certificate is due for renewal, but is already renewed in storage; reloading stored certificate",
-			zap.Strings("identifiers", oldCert.Names),
-			zap.Duration("remaining", timeLeft))
-
-		cfg := configs[oldCert.hash]
-
-		// crucially, this happens OUTSIDE a lock on the certCache
-		_, err := cfg.reloadManagedCertificate(ctx, oldCert)
+	// 1. Update ARI and queue any newly-due renewals.
+	for _, item := range ariQueue {
+		updated, changed, err := m.updateARI(ctx, item.policy, item.spec, item.cert, log)
 		if err != nil {
+			log.Error("updating ARI", slog.Any("error", err))
+		}
+		if changed && m.certNeedsRenewal(item.policy, updated.Chain(), updated.ari, true) {
+			item.cert = updated
+			addRenew(item)
+		}
+	}
+
+	// 2. Poll deferred optional alternate chains (e.g., landmark-relative MTCs).
+	for _, item := range altQueue {
+		if err := m.pollOptionalAlternates(ctx, item.policy, item.spec, item.cert, log); err != nil {
+			log.Warn("polling optional alternate chains",
+				slog.Any("identifiers", item.cert.Names),
+				slog.Any("error", err))
+		}
+	}
+
+	// 3. Reload certificates already renewed in storage by peers.
+	for _, item := range reloadQueue {
+		timeLeft := time.Until(expiresAt(item.cert.Leaf))
+		log.Info("certificate is due for renewal, but is already renewed in storage; reloading",
+			slog.Any("identifiers", item.cert.Names),
+			slog.String("spec_id", item.spec.id),
+			slog.Duration("remaining", timeLeft))
+		if _, err := m.reloadManagedCertificate(ctx, item.policy, item.spec, item.cert); err != nil {
 			log.Error("loading renewed certificate",
-				zap.Strings("identifiers", oldCert.Names),
-				zap.Error(err))
-			continue
+				slog.Any("identifiers", item.cert.Names),
+				slog.Any("error", err))
 		}
 	}
 
-	// Renewal queue
-	for _, oldCert := range renewQueue {
-		cfg := configs[oldCert.hash]
-		err := certCache.queueRenewalTask(ctx, oldCert, cfg)
-		if err != nil {
-			log.Error("queueing renewal task",
-				zap.Strings("identifiers", oldCert.Names),
-				zap.Error(err))
-			continue
-		}
+	// 4. Queue renewals.
+	for _, item := range renewQueue {
+		m.queueRenewalTask(ctx, item.policy, item.spec, item.cert)
 	}
 
-	// Deletion queue
-	certCache.mu.Lock()
-	for _, cert := range deleteQueue {
-		certCache.removeCertificate(cert)
+	// 5. Remove nameless/corrupt entries.
+	if len(deleteQueue) > 0 {
+		m.cacheMu.Lock()
+		for _, cert := range deleteQueue {
+			m.removeCertificateLocked(cert)
+		}
+		m.cacheMu.Unlock()
 	}
-	certCache.mu.Unlock()
 
 	return nil
 }
 
-func (certCache *Cache) queueRenewalTask(ctx context.Context, oldCert Certificate, cfg *Config) error {
-	log := certCache.logger.Named("maintenance")
+func (m *Manager) specForCert(ctx context.Context, p *Policy, cert Certificate) resolvedCertSpec {
+	specs := m.specsForPolicy(ctx, p)
+	for _, s := range specs {
+		if s.id == cert.specID {
+			return s
+		}
+	}
+	return specs[0]
+}
 
-	// Get the name which we should use to renew this certificate;
-	// we only support managing certificates with one name per cert,
-	// so this should be easy.
-	renewName := oldCert.Names[0]
-	jobName := "renew_" + renewName
+func hasDuePendingAlternate(pending []PendingAlternate, now time.Time) bool {
+	for _, pa := range pending {
+		if pa.URL != "" && (pa.NextPoll.IsZero() || !now.Before(pa.NextPoll)) {
+			return true
+		}
+	}
+	return false
+}
 
-	// If a previous attempt for this name failed, don't try again until the
-	// backoff schedule (the same retryIntervals used by doWithRetry) says
-	// we're allowed to. This is what actually paces retries now: each
-	// renewal job below makes just ONE attempt and returns, so it never
-	// occupies jm's dedup slot for longer than a single attempt takes.
-	// Without this check, a certificate that keeps needing renewal (e.g.
-	// because the underlying cause, like a DNS outage, hasn't cleared yet)
-	// would cause a new attempt on every single maintenance tick, which is
-	// exactly the hammering that retryIntervals exists to avoid.
-	if !renewalRetrySchedule.readyFor(jobName) {
-		log.Debug("certificate is due for renewal, but renewal already failed recently; waiting for backoff before retrying",
-			zap.Strings("identifiers", oldCert.Names))
+// pollOptionalAlternates polls any due deferred optional alternate chain URLs
+// (such as landmark-relative signatureless MTCs returning HTTP 202), saving
+// newly available chains to storage and atomically updating the cached cert.
+func (m *Manager) pollOptionalAlternates(ctx context.Context, p *Policy, spec resolvedCertSpec, cert Certificate, log *slog.Logger) error {
+	env := m.issuerEnvFor(p)
+	var fetcher AlternateChainFetcher
+	var matchedIssuer Issuer
+	for _, iss := range spec.issuers {
+		if storageIssuerKey(iss, spec.id) == cert.issuerKey {
+			if f, ok := IssuerAs[AlternateChainFetcher](iss); ok {
+				fetcher = f
+				matchedIssuer = iss
+				break
+			}
+		}
+	}
+	if fetcher == nil {
 		return nil
 	}
 
-	timeLeft := expiresAt(oldCert.Leaf).Sub(time.Now().UTC())
-	log.Info("queueing certificate for renewal",
-		zap.Strings("identifiers", oldCert.Names),
-		zap.Duration("remaining", timeLeft))
+	now := time.Now()
+	var remaining []PendingAlternate
+	var newlyFetched []CertificateChain
+	updatedMeta := false
 
-	// Queue up this renewal job (is a no-op if already active or queued,
-	// e.g. because this same certificate was independently queued for
-	// renewal elsewhere, such as manageOne or an on-demand handshake).
-	// Since this job makes only a single attempt (renewCertOnce) instead of
-	// looping internally for up to maxRetryDuration, it will not block
-	// future maintenance ticks from making progress once it returns.
-	jm.Submit(cfg.Logger, jobName, func() error {
-		timeLeft := expiresAt(oldCert.Leaf).Sub(time.Now().UTC())
-		log.Info("attempting certificate renewal",
-			zap.Strings("identifiers", oldCert.Names),
-			zap.Duration("remaining", timeLeft))
-
-		// perform renewal - crucially, this happens OUTSIDE a lock on certCache
-		err := cfg.renewCertOnce(ctx, renewName, false)
-		if err != nil {
-			if cfg.OnDemand != nil {
-				// loaded dynamically, remove dynamically
-				certCache.mu.Lock()
-				certCache.removeCertificate(oldCert)
-				certCache.mu.Unlock()
-			}
-			if exhausted := renewalRetrySchedule.recordFailure(jobName, time.Now()); exhausted {
-				log.Error("final attempt; giving up until next scheduled renewal check finds the certificate still needs renewal",
-					zap.Strings("identifiers", oldCert.Names),
-					zap.Error(err))
-			}
-			return fmt.Errorf("%v %v", oldCert.Names, err)
+	for _, pa := range cert.pendingAlternates {
+		if pa.URL == "" {
+			continue
 		}
-		renewalRetrySchedule.clear(jobName)
+		if !pa.NextPoll.IsZero() && now.Before(pa.NextPoll) {
+			remaining = append(remaining, pa)
+			continue
+		}
 
-		// successful renewal, so update in-memory cache by loading
-		// renewed certificate so it will be used with handshakes
-		_, err = cfg.reloadManagedCertificate(ctx, oldCert)
+		chains, err := fetcher.FetchAlternateChain(ctx, env, cert, pa.URL)
 		if err != nil {
-			return ErrNoRetry{fmt.Errorf("%v %v", oldCert.Names, err)}
+			var pendingErr *acme.CertificatePendingError
+			if errors.As(err, &pendingErr) {
+				next := pendingErr.RetryAfter
+				if next.IsZero() || !next.After(now) {
+					next = now.Add(5 * time.Minute)
+				}
+				remaining = append(remaining, PendingAlternate{URL: pa.URL, NextPoll: next})
+				updatedMeta = true
+				log.Debug("optional alternate chain still pending (HTTP 202)",
+					slog.Any("identifiers", cert.Names),
+					slog.String("url", pa.URL),
+					slog.Time("next_poll", next))
+				continue
+			}
+			// Transient error: retry on next tick.
+			remaining = append(remaining, PendingAlternate{URL: pa.URL, NextPoll: now.Add(5 * time.Minute)})
+			updatedMeta = true
+			log.Warn("failed fetching optional alternate chain",
+				slog.Any("identifiers", cert.Names),
+				slog.String("url", pa.URL),
+				slog.Any("error", err))
+			continue
+		}
+
+		for i := range chains {
+			chains[i].Signatureless = true
+			newlyFetched = append(newlyFetched, chains[i])
+		}
+		updatedMeta = true
+	}
+
+	if !updatedMeta {
+		return nil
+	}
+
+	// Reload authoritative resource, validate each alternate against the leaf key,
+	// save updated alternates + metadata, and refresh cache.
+	certRes, err := m.loadCertResource(ctx, p, matchedIssuer, spec.id, cert.Names[0], m.groundTruthStorageFor(p))
+	if err != nil {
+		return err
+	}
+
+	var validNew []altCertificate
+	for _, alt := range newlyFetched {
+		if err := validateCertificateChainPEM(alt.ChainPEM, certRes.PrivateKeyPEM, nil); err != nil {
+			log.Warn("ignoring invalid optional alternate chain",
+				slog.String("url", alt.URL),
+				slog.Any("error", err))
+			continue
+		}
+		pair, err := tls.X509KeyPair(alt.ChainPEM, certRes.PrivateKeyPEM)
+		if err != nil {
+			continue
+		}
+		if pair.Leaf == nil && len(pair.Certificate) > 0 {
+			pair.Leaf, _ = x509.ParseCertificate(pair.Certificate[0])
+		}
+		if pair.Leaf != nil && len(cert.Names) > 0 {
+			coversAll := true
+			for _, name := range cert.Names {
+				if err := pair.Leaf.VerifyHostname(name); err != nil {
+					log.Warn("ignoring optional alternate chain missing requested subject",
+						slog.String("url", alt.URL),
+						slog.String("subject", name),
+						slog.Any("error", err))
+					coversAll = false
+					break
+				}
+			}
+			if !coversAll {
+				continue
+			}
+		}
+		id := altChainID(alt)
+		certRes.Alternates = append(certRes.Alternates, StoredAlternate{
+			ID:                id,
+			URL:               alt.URL,
+			TrustAnchorID:     slices.Clone(alt.TrustAnchorID),
+			TrustAnchorGroups: cloneByteSlices(alt.TrustAnchorGroups),
+			Signatureless:     alt.Signatureless,
+		})
+		certRes.loadedAlternates = append(certRes.loadedAlternates, alt)
+		validNew = append(validNew, altCertificate{tlsCert: pair, chain: alt})
+	}
+	certRes.PendingAlternates = remaining
+
+	if err := m.saveCertResource(ctx, p, cert.issuerKey, certRes); err != nil {
+		return err
+	}
+
+	m.cacheMu.Lock()
+	if current, ok := m.cache[cert.hash]; ok {
+		current.alternates = append(current.alternates, validNew...)
+		current.pendingAlternates = remaining
+		m.cache[cert.hash] = current
+	}
+	m.cacheMu.Unlock()
+
+	for _, alt := range validNew {
+		log.Info("fetched optional alternate certificate chain",
+			slog.Any("identifiers", cert.Names),
+			slog.String("url", alt.chain.URL))
+		_ = m.emit(ctx, p, Event{
+			Kind:          EventAlternateFetched,
+			Identifier:    cert.Names[0],
+			Identifiers:   slices.Clone(cert.Names),
+			SpecID:        cert.specID,
+			Issuer:        cert.issuerKey,
+			AlternateURL:  alt.chain.URL,
+			TrustAnchorID: slices.Clone(alt.chain.TrustAnchorID),
+		})
+	}
+	return nil
+}
+
+func (m *Manager) queueRenewalTask(ctx context.Context, p *Policy, spec resolvedCertSpec, oldCert Certificate) {
+	log := m.loggerOrDefault().With(slog.String("component", "maintenance"))
+	renewName := oldCert.Names[0]
+	jobName := renewalJobName(renewName, spec.id)
+
+	if !m.backoff.readyFor(jobName) {
+		log.Debug("certificate is due for renewal, but renewal already failed recently; waiting for backoff",
+			slog.Any("identifiers", oldCert.Names),
+			slog.String("spec_id", spec.id))
+		return
+	}
+
+	timeLeft := time.Until(expiresAt(oldCert.Leaf))
+	log.Info("queueing certificate for renewal",
+		slog.Any("identifiers", oldCert.Names),
+		slog.String("spec_id", spec.id),
+		slog.Duration("remaining", timeLeft))
+
+	m.jobs.Submit(log, jobName, func() error {
+		log.Info("attempting certificate renewal",
+			slog.Any("identifiers", oldCert.Names),
+			slog.String("spec_id", spec.id),
+			slog.Duration("remaining", time.Until(expiresAt(oldCert.Leaf))))
+
+		err := m.renewCertOnce(ctx, p, spec, renewName, false)
+		if err != nil {
+			if p.OnDemand != nil {
+				m.cacheMu.Lock()
+				m.removeCertificateLocked(oldCert)
+				m.cacheMu.Unlock()
+			}
+			if exhausted := m.backoff.recordFailure(jobName, time.Now()); exhausted {
+				log.Error("final attempt; giving up until next scheduled renewal check",
+					slog.Any("identifiers", oldCert.Names),
+					slog.Any("error", err))
+			}
+			return fmt.Errorf("%v %w", oldCert.Names, err)
+		}
+		m.backoff.clear(jobName)
+
+		if _, err = m.reloadManagedCertificate(ctx, p, spec, oldCert); err != nil {
+			return ErrNoRetry{fmt.Errorf("%v %w", oldCert.Names, err)}
 		}
 		return nil
 	})
-
-	return nil
 }
 
-// updateOCSPStaples updates the OCSP stapling in all
-// eligible, cached certificates.
-//
-// OCSP maintenance strives to abide the relevant points on
-// Ryan Sleevi's recommendations for good OCSP support:
-// https://gist.github.com/sleevi/5efe9ef98961ecfb4da8
-func (certCache *Cache) updateOCSPStaples(ctx context.Context) {
-	logger := certCache.logger.Named("maintenance")
+func (m *Manager) updateOCSPStaples(ctx context.Context) {
+	logger := m.loggerOrDefault().With(slog.String("component", "maintenance"))
 
-	// temporary structures to store updates or tasks
-	// so that we can keep our locks short-lived
 	type ocspUpdate struct {
 		rawBytes []byte
 		parsed   *ocsp.Response
 	}
-	type updateQueueEntry struct {
+	type updateEntry struct {
 		cert           Certificate
 		certHash       string
 		lastNextUpdate time.Time
-		cfg            *Config
+		policy         *Policy
+		spec           resolvedCertSpec
 	}
-	type renewQueueEntry struct {
+	type renewEntry struct {
 		oldCert Certificate
-		cfg     *Config
+		policy  *Policy
+		spec    resolvedCertSpec
 	}
-	updated := make(map[string]ocspUpdate)
-	var updateQueue []updateQueueEntry // certs that need a refreshed staple
-	var renewQueue []renewQueueEntry   // certs that need to be renewed (due to revocation)
 
-	// obtain brief read lock during our scan to see which staples need updating;
-	// it is always released, even if a config callback panics
-	func() {
-		certCache.mu.RLock()
-		defer certCache.mu.RUnlock()
-		for certHash, cert := range certCache.cache {
-			// no point in updating OCSP for expired or "synthetic" certificates
-			if cert.Leaf == nil || cert.Expired() {
-				continue
-			}
-			cfg, err := certCache.getConfig(cert)
-			if err != nil {
-				logger.Error("unable to get automation config for certificate; maintenance for this certificate will likely fail",
-					zap.Strings("identifiers", cert.Names),
-					zap.Error(err))
-				continue
-			}
-			// always try to replace revoked certificates, even if OCSP response is still fresh
-			if certShouldBeForceRenewed(cert) {
-				renewQueue = append(renewQueue, renewQueueEntry{
-					oldCert: cert,
-					cfg:     cfg,
-				})
-				continue
-			}
-			// if the status is not fresh, get a new one
-			var lastNextUpdate time.Time
-			if cert.ocsp != nil {
-				lastNextUpdate = cert.ocsp.NextUpdate
-				if cert.ocsp.Status != ocsp.Unknown && freshOCSP(cert.ocsp) {
-					// no need to update our staple if still fresh and not Unknown
-					continue
-				}
-			}
-			updateQueue = append(updateQueue, updateQueueEntry{cert, certHash, lastNextUpdate, cfg})
+	// Snapshot cached certificates outside PolicyForSubject callbacks.
+	var snapshot []Certificate
+	m.cacheMu.RLock()
+	for _, cert := range m.cache {
+		if cert.Leaf == nil || cert.Expired() || cert.IsMTC() {
+			continue
 		}
-	}()
+		snapshot = append(snapshot, cert)
+	}
+	m.cacheMu.RUnlock()
 
-	// perform updates outside of any lock on certCache
+	updated := make(map[string]ocspUpdate)
+	var updateQueue []updateEntry
+	var renewQueue []renewEntry
+
+	for _, cert := range snapshot {
+		p, err := m.policyFor(ctx, firstOrEmpty(cert.Names))
+		if err != nil {
+			logger.Error("unable to resolve policy for OCSP maintenance",
+				slog.Any("identifiers", cert.Names),
+				slog.Any("error", err))
+			continue
+		}
+		if p.OCSP.DisableStapling {
+			continue
+		}
+		spec := m.specForCert(ctx, p, cert)
+		if certShouldBeForceRenewed(cert) {
+			renewQueue = append(renewQueue, renewEntry{oldCert: cert, policy: p, spec: spec})
+			continue
+		}
+		var lastNextUpdate time.Time
+		if cert.ocsp != nil {
+			lastNextUpdate = cert.ocsp.NextUpdate
+			if cert.ocsp.Status != ocsp.Unknown && freshOCSP(cert.ocsp) {
+				continue
+			}
+		}
+		updateQueue = append(updateQueue, updateEntry{
+			cert:           cert,
+			certHash:       cert.hash,
+			lastNextUpdate: lastNextUpdate,
+			policy:         p,
+			spec:           spec,
+		})
+	}
+
 	for _, qe := range updateQueue {
 		cert := qe.cert
-		certHash := qe.certHash
-		lastNextUpdate := qe.lastNextUpdate
-
-		if qe.cfg == nil {
-			// this is bad if this happens, probably a programmer error (oops)
-			logger.Error("no configuration associated with certificate; unable to manage OCSP staples",
-				zap.Strings("identifiers", cert.Names))
-			continue
-		}
-
-		// this is the background refresher, so read storage rather than the
-		// local cache to pick up staples refreshed by other instances
-		err := stapleOCSP(ctx, qe.cfg.OCSP, qe.cfg.groundTruthStorage(), &cert, nil)
+		err := stapleOCSP(ctx, qe.policy.OCSP, m.groundTruthStorageFor(qe.policy), &cert, nil, logger)
 		if err != nil {
 			if cert.ocsp != nil {
-				// if there was no staple before, that's fine; otherwise we should log the error
-				logger.Error("stapling OCSP",
-					zap.Strings("identifiers", cert.Names),
-					zap.Error(err))
+				logger.Error("stapling OCSP", slog.Any("identifiers", cert.Names), slog.Any("error", err))
 			}
 			continue
 		}
 
-		// By this point, we've obtained the latest OCSP response.
-		// If there was no staple before, or if the response is updated, make
-		// sure we apply the update to all names on the certificate if
-		// the status is still Good.
-		if cert.ocsp != nil && cert.ocsp.Status == ocsp.Good && (lastNextUpdate.IsZero() || lastNextUpdate != cert.ocsp.NextUpdate) {
+		if cert.ocsp != nil && cert.ocsp.Status == ocsp.Good && (qe.lastNextUpdate.IsZero() || qe.lastNextUpdate != cert.ocsp.NextUpdate) {
 			logger.Info("advancing OCSP staple",
-				zap.Strings("identifiers", cert.Names),
-				zap.Time("from", lastNextUpdate),
-				zap.Time("to", cert.ocsp.NextUpdate))
-			updated[certHash] = ocspUpdate{rawBytes: cert.Certificate.OCSPStaple, parsed: cert.ocsp}
+				slog.Any("identifiers", cert.Names),
+				slog.Time("from", qe.lastNextUpdate),
+				slog.Time("to", cert.ocsp.NextUpdate))
+			updated[qe.certHash] = ocspUpdate{rawBytes: cert.Certificate.OCSPStaple, parsed: cert.ocsp}
 		}
 
-		// If the updated staple shows that the certificate was revoked, we should immediately renew it
 		if certShouldBeForceRenewed(cert) {
-			qe.cfg.emit(ctx, "cert_ocsp_revoked", map[string]any{
-				"subjects":    cert.Names,
-				"certificate": cert,
-				"reason":      cert.ocsp.RevocationReason,
-				"revoked_at":  cert.ocsp.RevokedAt,
+			certCopy := cert
+			_ = m.emit(ctx, qe.policy, Event{
+				Kind:             EventCertOCSPRevoked,
+				Identifiers:      slices.Clone(cert.Names),
+				Certificate:      &certCopy,
+				RevocationReason: cert.ocsp.RevocationReason,
+				RevokedAt:        cert.ocsp.RevokedAt,
 			})
-
-			renewQueue = append(renewQueue, renewQueueEntry{
-				oldCert: cert,
-				cfg:     qe.cfg,
-			})
+			renewQueue = append(renewQueue, renewEntry{oldCert: cert, policy: qe.policy, spec: qe.spec})
 		}
 	}
 
-	// These write locks should be brief since we have all the info we need now.
 	for certKey, update := range updated {
-		certCache.mu.Lock()
-		if cert, ok := certCache.cache[certKey]; ok {
+		m.cacheMu.Lock()
+		if cert, ok := m.cache[certKey]; ok {
 			cert.ocsp = update.parsed
 			cert.Certificate.OCSPStaple = update.rawBytes
-			certCache.cache[certKey] = cert
+			m.cache[certKey] = cert
 		}
-		certCache.mu.Unlock()
+		m.cacheMu.Unlock()
 	}
 
-	// We attempt to replace any certificates that were revoked.
-	// Crucially, this happens OUTSIDE a lock on the certCache.
 	for _, renew := range renewQueue {
-		_, err := renew.cfg.forceRenew(ctx, logger, renew.oldCert)
-		if err != nil {
+		if _, err := m.forceRenew(ctx, renew.policy, renew.spec, logger, renew.oldCert); err != nil {
 			logger.Info("forcefully renewing certificate due to REVOKED status",
-				zap.Strings("identifiers", renew.oldCert.Names),
-				zap.Error(err))
+				slog.Any("identifiers", renew.oldCert.Names),
+				slog.Any("error", err))
 		}
 	}
 }
 
-// storedARIIsNewer returns true if storedCert, which was loaded from storage, has ARI
-// that is newer than that of the same certificate that is already loaded, along with
-// the value from storage.
 func storedARIIsNewer(cert Certificate, storedCert acme.Certificate) (bool, acme.RenewalInfo) {
 	if storedCert.RenewalInfo == nil || storedCert.RenewalInfo.RetryAfter == nil {
 		return false, acme.RenewalInfo{}
 	}
-	// prefer stored info if it has a window and the loaded one doesn't,
-	// or if the one in storage has a later RetryAfter (though I suppose
-	// it's not guaranteed, typically those will move forward in time)
 	if (!cert.ari.HasWindow() && storedCert.RenewalInfo.HasWindow()) ||
 		(cert.ari.RetryAfter == nil || storedCert.RenewalInfo.RetryAfter.After(*cert.ari.RetryAfter)) {
 		return true, *storedCert.RenewalInfo
@@ -462,246 +556,183 @@ func storedARIIsNewer(cert Certificate, storedCert acme.Certificate) (bool, acme
 	return false, acme.RenewalInfo{}
 }
 
-// loadStoredACMECertificateMetadata loads the stored ACME certificate data
-// from the cert's sidecar JSON file.
-func (cfg *Config) loadStoredACMECertificateMetadata(ctx context.Context, cert Certificate) (acme.Certificate, error) {
-	metaBytes, err := cfg.Storage.Load(ctx, StorageKeys.SiteMeta(cert.issuerKey, cert.Names[0]))
+func (m *Manager) loadStoredACMECertificateMetadata(ctx context.Context, p *Policy, cert Certificate) (CertificateResource, acme.Certificate, error) {
+	metaBytes, err := m.storageFor(p).Load(ctx, StorageKeys.SiteMeta(cert.issuerKey, cert.Names[0]))
 	if err != nil {
-		return acme.Certificate{}, fmt.Errorf("loading cert metadata: %w", err)
+		return CertificateResource{}, acme.Certificate{}, fmt.Errorf("loading cert metadata: %w", err)
 	}
-
 	var certRes CertificateResource
 	if err = json.Unmarshal(metaBytes, &certRes); err != nil {
-		return acme.Certificate{}, fmt.Errorf("unmarshaling cert metadata: %w", err)
+		return CertificateResource{}, acme.Certificate{}, fmt.Errorf("unmarshaling cert metadata: %w", err)
 	}
-
 	var acmeCert acme.Certificate
-	if err = json.Unmarshal(certRes.IssuerData, &acmeCert); err != nil {
-		return acme.Certificate{}, fmt.Errorf("unmarshaling potential ACME issuer metadata: %v", err)
+	if len(certRes.IssuerData) > 0 {
+		if err = json.Unmarshal(certRes.IssuerData, &acmeCert); err != nil {
+			return certRes, acme.Certificate{}, fmt.Errorf("unmarshaling ACME issuer metadata: %w", err)
+		}
 	}
-
-	return acmeCert, nil
+	return certRes, acmeCert, nil
 }
 
-// updateARI updates the cert's ACME renewal info, first by checking storage for a newer
-// one, or getting it from the CA if needed. The updated info is stored in storage and
-// updated in the cache. The certificate with the updated ARI is returned, or the one
-// in storage if another instance replaced it. If true is
-// returned, the ARI window or selected time has changed, and the caller should check if
-// the cert needs to be renewed now, even if there is an error.
-//
-// This will always try to ARI without checking if it needs to be refreshed. Call
-// NeedsRefresh() on the RenewalInfo first, and only call this if that returns true.
-func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.Logger) (updatedCert Certificate, changed bool, err error) {
+func (m *Manager) updateARI(ctx context.Context, p *Policy, spec resolvedCertSpec, cert Certificate, logger *slog.Logger) (updatedCert Certificate, changed bool, err error) {
 	logger = logger.With(
-		zap.Strings("identifiers", cert.Names),
-		zap.String("hash", cert.hash),
-		zap.String("ari_unique_id", cert.ari.UniqueIdentifier),
-		zap.Time("expiration", expiresAt(cert.Leaf)))
+		slog.Any("identifiers", cert.Names),
+		slog.String("hash", cert.hash),
+		slog.String("ari_unique_id", cert.ari.UniqueIdentifier),
+		slog.Time("expiration", expiresAt(cert.Leaf)))
 
 	updatedCert = cert
 	oldARI := cert.ari
+	storage := m.storageFor(p)
+	env := m.issuerEnvFor(p)
 
-	// synchronize ARI fetching; see #297
 	lockName := "ari_" + cert.ari.UniqueIdentifier
-	if _, ok := cfg.Storage.(TryLocker); ok {
-		ok, err := tryAcquireLock(ctx, cfg.Storage, lockName)
+	if _, ok := storage.(TryLocker); ok {
+		ok, err := m.locks.tryAcquire(ctx, storage, lockName)
 		if err != nil {
-			return cert, false, fmt.Errorf("unable to obtain ARI lock: %v", err)
+			return cert, false, fmt.Errorf("unable to obtain ARI lock: %w", err)
 		}
 		if !ok {
-			logger.Debug("attempted to obtain ARI lock but it was already taken")
+			logger.Debug("ARI lock already taken")
 			return cert, false, nil
 		}
-	} else if err := acquireLock(ctx, cfg.Storage, lockName); err != nil {
-		return cert, false, fmt.Errorf("unable to obtain ARI lock: %v", err)
+	} else if err := m.locks.acquire(ctx, storage, lockName); err != nil {
+		return cert, false, fmt.Errorf("unable to obtain ARI lock: %w", err)
 	}
 	defer func() {
-		if err := releaseLock(ctx, cfg.Storage, lockName); err != nil {
-			logger.Error("unable to release ARI lock", zap.Error(err))
+		if err := m.locks.release(ctx, storage, lockName); err != nil {
+			logger.Error("unable to release ARI lock", slog.Any("error", err))
 		}
 	}()
 
-	storedCert, err := cfg.loadStoredACMECertificateMetadata(ctx, cert)
+	storedRes, storedCert, err := m.loadStoredACMECertificateMetadata(ctx, p, cert)
 
-	// if another instance replaced the certificate before it was due for renewal, for
-	// example because it was revoked or renewed manually, use that one (its ARI doesn't
-	// apply to ours)
 	if err == nil && (storedCert.RenewalInfo == nil || storedCert.RenewalInfo.UniqueIdentifier != cert.ari.UniqueIdentifier) {
-		newCert, err := cfg.loadManagedCertificate(ctx, cert.Names[0], cfg.groundTruthStorage())
-		if err != nil {
-			return cert, false, fmt.Errorf("loading certificate from storage that may have replaced ours: %w", err)
+		newCert, loadErr := m.loadManagedCertificate(ctx, p, spec, cert.Names[0], m.groundTruthStorageFor(p))
+		if loadErr != nil {
+			return cert, false, fmt.Errorf("loading certificate from storage that may have replaced ours: %w", loadErr)
 		}
 		if newCert.hash != cert.hash {
-			if newCert.NeedsRenewal(cfg) {
+			if m.certNeedsRenewal(p, newCert.Chain(), newCert.ari, false) {
 				return cert, false, nil
 			}
 			logger.Info("certificate was replaced in storage; using that one")
-			cfg.certCache.replaceCertificate(cert, newCert)
+			m.replaceCertificate(cert, newCert)
 			return newCert, false, nil
 		}
 	}
 
-	// see if the stored value has been refreshed already by another instance
 	gotNewARI, newARI := storedARIIsNewer(cert, storedCert)
 
-	// when we're all done, log if something about the schedule is different
-	// ("WARN" level because ARI window changing may be a sign of external trouble
-	// and we want to draw their attention to a potential explanation URL)
 	defer func() {
 		changed = !newARI.SameWindow(oldARI)
-
 		if changed {
 			logger.Warn("ARI window or selected renewal time changed",
-				zap.Time("prev_start", oldARI.SuggestedWindow.Start),
-				zap.Time("next_start", newARI.SuggestedWindow.Start),
-				zap.Time("prev_end", oldARI.SuggestedWindow.End),
-				zap.Time("next_end", newARI.SuggestedWindow.End),
-				zap.Time("prev_selected_time", oldARI.SelectedTime),
-				zap.Time("next_selected_time", newARI.SelectedTime),
-				zap.String("explanation_url", newARI.ExplanationURL))
+				slog.Time("prev_start", oldARI.SuggestedWindow.Start),
+				slog.Time("next_start", newARI.SuggestedWindow.Start),
+				slog.Time("prev_end", oldARI.SuggestedWindow.End),
+				slog.Time("next_end", newARI.SuggestedWindow.End),
+				slog.Time("prev_selected_time", oldARI.SelectedTime),
+				slog.Time("next_selected_time", newARI.SelectedTime),
+				slog.String("explanation_url", newARI.ExplanationURL))
 		}
 	}()
 
 	if err == nil && gotNewARI {
-		// great, storage has a newer one we can use
-		cfg.certCache.mu.Lock()
+		m.cacheMu.Lock()
 		var ok bool
-		updatedCert, ok = cfg.certCache.cache[cert.hash]
+		updatedCert, ok = m.cache[cert.hash]
 		if !ok {
-			// cert is no longer in the cache... why? what's the right thing to do here?
-			cfg.certCache.mu.Unlock()
-			updatedCert = cert       // return input cert, not an empty one
-			updatedCert.ari = newARI // might as well give it the new ARI for the benefit of our caller, but it won't be updated in the cache or in storage
-			logger.Warn("loaded newer ARI from storage, but certificate is no longer in cache; newer ARI will be returned to caller, but not persisted in the cache",
-				zap.Time("selected_time", newARI.SelectedTime),
-				zap.Timep("ari_retry_after", newARI.RetryAfter),
-				zap.String("explanation_url", newARI.ExplanationURL))
+			m.cacheMu.Unlock()
+			updatedCert = cert
+			updatedCert.ari = newARI
 			return
 		}
 		updatedCert.ari = newARI
-		cfg.certCache.cache[cert.hash] = updatedCert
-		cfg.certCache.mu.Unlock()
-		logger.Info("reloaded ARI with newer one in storage",
-			zap.Time("selected_time", newARI.SelectedTime),
-			zap.Timep("ari_retry_after", newARI.RetryAfter))
+		m.cache[cert.hash] = updatedCert
+		m.cacheMu.Unlock()
+		logger.Info("reloaded ARI with newer one in storage", slog.Time("selected_time", newARI.SelectedTime))
 		return
 	}
 
 	if err != nil {
-		logger.Error("error while checking storage for updated ARI; updating ARI now", zap.Error(err))
+		logger.Error("error while checking storage for updated ARI; querying CA", slog.Any("error", err))
 	}
 
-	// of the issuers configured, hopefully one of them is the ACME CA we got the cert from
-	for _, iss := range cfg.Issuers {
-		if ariGetter, ok := iss.(RenewalInfoGetter); ok && iss.IssuerKey() == cert.issuerKey {
-			newARI, err = ariGetter.GetRenewalInfo(ctx, cert) // be sure to use existing newARI variable so we can compare against old value in the defer
-			if err != nil {
-				// could be anything, but a common error might simply be the "wrong" ACME CA
-				// (meaning, different from the one that issued the cert, thus the only one
-				// that would have any ARI for it) if multiple ACME CAs are configured
-				logger.Error("failed updating renewal info from ACME CA",
-					zap.String("issuer_key", iss.IssuerKey()),
-					zap.Error(err))
-				continue
-			}
+	for _, iss := range spec.issuers {
+		if storageIssuerKey(iss, spec.id) != cert.issuerKey {
+			continue
+		}
+		ariGetter, ok := IssuerAs[RenewalInfoGetter](iss)
+		if !ok {
+			continue
+		}
+		newARI, err = ariGetter.GetRenewalInfo(ctx, env, cert)
+		if err != nil {
+			logger.Error("failed updating renewal info from ACME CA",
+				slog.String("issuer_key", cert.issuerKey),
+				slog.Any("error", err))
+			continue
+		}
 
-			// when we get the latest ARI, the acme package will select a time within the window
-			// for us; of course, since it's random, it's likely different from the previously-
-			// selected time; but if the window doesn't change, there's no need to change the
-			// selected time (the acme package doesn't know the previous window to know better)
-			// ... so if the window hasn't changed we'll just put back the selected time
-			if newARI.SameWindow(oldARI) && !oldARI.SelectedTime.IsZero() {
-				newARI.SelectedTime = oldARI.SelectedTime
-			}
+		if newARI.SameWindow(oldARI) && !oldARI.SelectedTime.IsZero() {
+			newARI.SelectedTime = oldARI.SelectedTime
+		}
 
-			// then store the updated ARI (even if the window didn't change, the Retry-After
-			// likely did) in cache and storage
-
-			// be sure we get the cert from the cache while inside a lock to avoid logical races
-			cfg.certCache.mu.Lock()
-			updatedCert, ok = cfg.certCache.cache[cert.hash]
-			if !ok {
-				// cert is no longer in the cache; this can happen for several reasons (past expiration,
-				// rejected by on-demand permission module, random eviction due to full cache, etc), but
-				// it probably means we don't have use of this ARI update now, so while we can return it
-				// to the caller, we don't persist it anywhere beyond that...
-				cfg.certCache.mu.Unlock()
-				updatedCert = cert       // return input cert, not an empty one
-				updatedCert.ari = newARI // might as well give it the new ARI for the benefit of our caller, but it won't be updated in the cache or in storage
-				logger.Warn("obtained ARI update, but certificate no longer in cache; ARI update will be returned to caller, but not stored",
-					zap.Time("selected_time", newARI.SelectedTime),
-					zap.Timep("ari_retry_after", newARI.RetryAfter),
-					zap.String("explanation_url", newARI.ExplanationURL))
-				return
-			}
+		m.cacheMu.Lock()
+		updatedCert, ok = m.cache[cert.hash]
+		if !ok {
+			m.cacheMu.Unlock()
+			updatedCert = cert
 			updatedCert.ari = newARI
-			cfg.certCache.cache[cert.hash] = updatedCert
-			cfg.certCache.mu.Unlock()
-
-			// update the ARI value in storage
-			var certData acme.Certificate
-			certData, err = cfg.loadStoredACMECertificateMetadata(ctx, cert)
-			if err != nil {
-				err = fmt.Errorf("got new ARI from %s, but failed loading stored certificate metadata: %v", iss.IssuerKey(), err)
-				return
-			}
-			certData.RenewalInfo = &newARI
-			var certDataBytes, certResBytes []byte
-			certDataBytes, err = json.Marshal(certData)
-			if err != nil {
-				err = fmt.Errorf("got new ARI from %s, but failed marshaling certificate ACME metadata: %v", iss.IssuerKey(), err)
-				return
-			}
-			certResBytes, err = json.MarshalIndent(CertificateResource{
-				SANs:       cert.Names,
-				IssuerData: certDataBytes,
-			}, "", "\t")
-			if err != nil {
-				err = fmt.Errorf("got new ARI from %s, but could not re-encode certificate metadata: %v", iss.IssuerKey(), err)
-				return
-			}
-			if err = cfg.Storage.Store(ctx, StorageKeys.SiteMeta(cert.issuerKey, cert.Names[0]), certResBytes); err != nil {
-				err = fmt.Errorf("got new ARI from %s, but could not store it with certificate metadata: %v", iss.IssuerKey(), err)
-				return
-			}
-
-			logger.Info("updated and stored ACME renewal information",
-				zap.Time("selected_time", newARI.SelectedTime),
-				zap.Timep("ari_retry_after", newARI.RetryAfter),
-				zap.String("explanation_url", newARI.ExplanationURL))
-
 			return
 		}
+		updatedCert.ari = newARI
+		m.cache[cert.hash] = updatedCert
+		m.cacheMu.Unlock()
+
+		var certData acme.Certificate
+		storedRes, certData, err = m.loadStoredACMECertificateMetadata(ctx, p, cert)
+		if err != nil {
+			err = fmt.Errorf("got new ARI from %s, but failed loading stored certificate metadata: %w", cert.issuerKey, err)
+			return
+		}
+		certData.RenewalInfo = &newARI
+		certDataBytes, err := json.Marshal(certData)
+		if err != nil {
+			return updatedCert, false, fmt.Errorf("marshaling certificate ACME metadata: %w", err)
+		}
+		storedRes.SANs = cert.Names
+		storedRes.IssuerData = certDataBytes
+		certResBytes, err := json.MarshalIndent(storedRes, "", "\t")
+		if err != nil {
+			return updatedCert, false, fmt.Errorf("re-encoding certificate metadata: %w", err)
+		}
+		if err = storage.Store(ctx, StorageKeys.SiteMeta(cert.issuerKey, cert.Names[0]), certResBytes); err != nil {
+			return updatedCert, false, fmt.Errorf("storing updated ARI metadata: %w", err)
+		}
+
+		logger.Info("updated and stored ACME renewal information",
+			slog.Time("selected_time", newARI.SelectedTime),
+			slog.String("explanation_url", newARI.ExplanationURL))
+		return updatedCert, changed, nil
 	}
 
-	err = fmt.Errorf("could not fully update ACME renewal info: either no issuer supporting ARI is configured for certificate, or all such failed (make sure the ACME CA that issued the certificate is configured)")
+	err = fmt.Errorf("could not update ACME renewal info: no matching RenewalInfoGetter issuer configured for %s", cert.issuerKey)
 	return
 }
 
 // CleanStorageOptions specifies how to clean up a storage unit.
 type CleanStorageOptions struct {
-	// Optional custom logger.
-	Logger *zap.Logger
-
-	// Optional ID of the instance initiating the cleaning.
-	InstanceID string
-
-	// If set, cleaning will be skipped if it was performed
-	// more recently than this interval.
-	Interval time.Duration
-
-	// Whether to clean cached OCSP staples.
-	OCSPStaples bool
-
-	// Whether to cleanup expired certificates, and if so,
-	// how long to let them stay after they've expired.
+	Logger                 *slog.Logger
+	InstanceID             string
+	Interval               time.Duration
+	OCSPStaples            bool
 	ExpiredCerts           bool
 	ExpiredCertGracePeriod time.Duration
 }
 
-// CleanStorage removes assets which are no longer useful,
-// according to opts.
+// CleanStorage removes expired OCSP staples and expired certificates from storage.
 func CleanStorage(ctx context.Context, storage Storage, opts CleanStorageOptions) error {
 	const (
 		lockName   = "storage_clean"
@@ -709,65 +740,54 @@ func CleanStorage(ctx context.Context, storage Storage, opts CleanStorageOptions
 	)
 
 	if opts.Logger == nil {
-		opts.Logger = defaultLogger.Named("clean_storage")
+		opts.Logger = slog.Default().With(slog.String("component", "clean_storage"))
 	}
-	opts.Logger = opts.Logger.With(zap.Any("storage", storage))
+	logger := opts.Logger.With(slog.Any("storage", storage))
+	lt := newLockTracker()
 
-	// storage cleaning should be globally exclusive
-	if err := acquireLock(ctx, storage, lockName); err != nil {
-		return fmt.Errorf("unable to acquire %s lock: %v", lockName, err)
+	if err := lt.acquire(ctx, storage, lockName); err != nil {
+		return fmt.Errorf("unable to acquire %s lock: %w", lockName, err)
 	}
 	defer func() {
-		if err := releaseLock(ctx, storage, lockName); err != nil {
-			opts.Logger.Error("unable to release lock", zap.Error(err))
-			return
+		if err := lt.release(ctx, storage, lockName); err != nil {
+			logger.Error("unable to release lock", slog.Any("error", err))
 		}
 	}()
 
-	// cleaning should not happen more often than the interval
 	if opts.Interval > 0 {
 		lastCleanBytes, err := storage.Load(ctx, storageKey)
 		if !errors.Is(err, fs.ErrNotExist) {
 			if err != nil {
-				return fmt.Errorf("loading last clean timestamp: %v", err)
+				return fmt.Errorf("loading last clean timestamp: %w", err)
 			}
-
 			var lastClean lastCleanPayload
-			err = json.Unmarshal(lastCleanBytes, &lastClean)
-			if err != nil {
-				return fmt.Errorf("decoding last clean data: %v", err)
+			if err := json.Unmarshal(lastCleanBytes, &lastClean); err != nil {
+				return fmt.Errorf("decoding last clean data: %w", err)
 			}
-
 			lastTLSClean := lastClean["tls"]
 			if time.Since(lastTLSClean.Timestamp) < opts.Interval {
 				nextTime := time.Now().Add(opts.Interval)
-				opts.Logger.Info("storage cleaning happened too recently; skipping for now",
-					zap.String("instance", lastTLSClean.InstanceID),
-					zap.Time("try_again", nextTime),
-					zap.Duration("try_again_in", time.Until(nextTime)),
-				)
+				logger.Info("storage cleaning happened too recently; skipping for now",
+					slog.String("instance", lastTLSClean.InstanceID),
+					slog.Time("try_again", nextTime))
 				return nil
 			}
 		}
 	}
 
-	opts.Logger.Info("cleaning storage unit")
+	logger.Info("cleaning storage unit")
 
 	if opts.OCSPStaples {
-		err := deleteOldOCSPStaples(ctx, storage, opts.Logger)
-		if err != nil {
-			opts.Logger.Error("deleting old OCSP staples", zap.Error(err))
+		if err := deleteOldOCSPStaples(ctx, storage, logger); err != nil {
+			logger.Error("deleting old OCSP staples", slog.Any("error", err))
 		}
 	}
 	if opts.ExpiredCerts {
-		err := deleteExpiredCerts(ctx, storage, opts.Logger, opts.ExpiredCertGracePeriod)
-		if err != nil {
-			opts.Logger.Error("deleting expired certificates staples", zap.Error(err))
+		if err := deleteExpiredCerts(ctx, lt, storage, logger, opts.ExpiredCertGracePeriod); err != nil {
+			logger.Error("deleting expired certificates", slog.Any("error", err))
 		}
 	}
-	// TODO: delete stale locks?
 
-	// update the last-clean time
 	lastCleanBytes, err := json.Marshal(lastCleanPayload{
 		"tls": lastCleaned{
 			Timestamp:  time.Now(),
@@ -775,12 +795,11 @@ func CleanStorage(ctx context.Context, storage Storage, opts CleanStorageOptions
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("encoding last cleaned info: %v", err)
+		return fmt.Errorf("encoding last cleaned info: %w", err)
 	}
 	if err := storage.Store(ctx, storageKey, lastCleanBytes); err != nil {
-		return fmt.Errorf("storing last clean info: %v", err)
+		return fmt.Errorf("storing last clean info: %w", err)
 	}
-
 	return nil
 }
 
@@ -791,69 +810,50 @@ type lastCleaned struct {
 	InstanceID string    `json:"instance_id,omitempty"`
 }
 
-func deleteOldOCSPStaples(ctx context.Context, storage Storage, logger *zap.Logger) error {
+func deleteOldOCSPStaples(ctx context.Context, storage Storage, logger *slog.Logger) error {
 	ocspKeys, err := storage.List(ctx, prefixOCSP, false)
 	if err != nil {
-		// maybe just hasn't been created yet; no big deal
 		return nil
 	}
 	for _, key := range ocspKeys {
-		// if context was cancelled, quit early; otherwise proceed
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		ocspBytes, err := storage.Load(ctx, key)
 		if err != nil {
-			logger.Error("while deleting old OCSP staples, unable to load staple file", zap.Error(err))
+			logger.Error("unable to load OCSP staple file", slog.Any("error", err))
 			continue
 		}
 		resp, err := ocsp.ParseResponse(ocspBytes, nil)
-		if err != nil {
-			// contents are invalid; delete it
-			err = storage.Delete(ctx, key)
-			if err != nil {
-				logger.Error("purging corrupt staple file", zap.String("storage_key", key), zap.Error(err))
-			}
-			continue
-		}
-		if time.Now().After(resp.NextUpdate) {
-			// response has expired; delete it
-			err = storage.Delete(ctx, key)
-			if err != nil {
-				logger.Error("purging expired staple file", zap.String("storage_key", key), zap.Error(err))
+		if err != nil || time.Now().After(resp.NextUpdate) {
+			if err := storage.Delete(ctx, key); err != nil {
+				logger.Error("purging stale OCSP staple file", slog.String("storage_key", key), slog.Any("error", err))
 			}
 		}
 	}
 	return nil
 }
 
-func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger, gracePeriod time.Duration) error {
+func deleteExpiredCerts(ctx context.Context, lt *lockTracker, storage Storage, logger *slog.Logger, gracePeriod time.Duration) error {
 	issuerKeys, err := storage.List(ctx, prefixCerts, false)
 	if err != nil {
-		// maybe just hasn't been created yet; no big deal
 		return nil
 	}
 
 	for _, issuerKey := range issuerKeys {
 		siteKeys, err := storage.List(ctx, issuerKey, false)
 		if err != nil {
-			logger.Error("listing contents", zap.String("issuer_key", issuerKey), zap.Error(err))
+			logger.Error("listing contents", slog.String("issuer_key", issuerKey), slog.Any("error", err))
 			continue
 		}
 
 		for _, siteKey := range siteKeys {
-			// if context was cancelled, quit early; otherwise proceed
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			default:
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-
 			siteAssets, err := storage.List(ctx, siteKey, false)
 			if err != nil {
-				logger.Error("listing site contents", zap.String("site_key", siteKey), zap.Error(err))
+				logger.Error("listing site contents", slog.String("site_key", siteKey), slog.Any("error", err))
 				continue
 			}
 
@@ -867,7 +867,7 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 
 				certFile, err := storage.Load(ctx, assetKey)
 				if err != nil {
-					return fmt.Errorf("loading certificate file %s: %v", assetKey, err)
+					return fmt.Errorf("loading certificate file %s: %w", assetKey, err)
 				}
 				block, _ := pem.Decode(certFile)
 				if block == nil || block.Type != "CERTIFICATE" {
@@ -875,25 +875,23 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 				}
 				cert, err := x509.ParseCertificate(block.Bytes)
 				if err != nil {
-					return fmt.Errorf("certificate file %s is malformed; error parsing PEM: %v", assetKey, err)
+					return fmt.Errorf("certificate file %s is malformed: %w", assetKey, err)
 				}
 
 				if time.Since(expiresAt(cert)) >= gracePeriod {
-					if err := cleanupExpiredCertAsset(ctx, storage, logger, assetKey, cert, certFile); err != nil {
+					if err := cleanupExpiredCertAsset(ctx, lt, storage, logger, assetKey, cert, certFile); err != nil {
 						return err
 					}
 				}
 			}
 
-			// update listing; if folder is empty, delete it
 			siteAssets, err = storage.List(ctx, siteKey, false)
 			if err != nil {
 				continue
 			}
 			if len(siteAssets) == 0 {
-				err := deleteEmptySiteFolder(ctx, storage, logger, siteKey)
-				if err != nil {
-					return fmt.Errorf("deleting empty site folder %s: %v", siteKey, err)
+				if err := deleteEmptySiteFolder(ctx, lt, storage, logger, siteKey); err != nil {
+					return fmt.Errorf("deleting empty site folder %s: %w", siteKey, err)
 				}
 			}
 		}
@@ -901,10 +899,8 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 	return nil
 }
 
-// deleteEmptySiteFolder rechecks the listing under the same lock as
-// saveCertResource, since a save may have filled the folder in the meantime.
-func deleteEmptySiteFolder(ctx context.Context, storage Storage, logger *zap.Logger, siteKey string) error {
-	return withStorageFolderLock(ctx, storage, logger, siteKey, func() error {
+func deleteEmptySiteFolder(ctx context.Context, lt *lockTracker, storage Storage, logger *slog.Logger, siteKey string) error {
+	return withStorageFolderLock(ctx, lt, storage, logger, siteKey, func() error {
 		assets, err := storage.List(ctx, siteKey, false)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -915,18 +911,14 @@ func deleteEmptySiteFolder(ctx context.Context, storage Storage, logger *zap.Log
 		if len(assets) > 0 {
 			return nil
 		}
-		logger.Info("deleting site folder because key is empty", zap.String("site_key", siteKey))
+		logger.Info("deleting site folder because key is empty", slog.String("site_key", siteKey))
 		return storage.Delete(ctx, siteKey)
 	})
 }
 
-// cleanupExpiredCertAsset deletes the certificate if it's still the one that was
-// observed by the scan. The folder lock prevents deleting one that is being saved.
-// A renewal that finds the assets missing obtains a new certificate instead.
-func cleanupExpiredCertAsset(ctx context.Context, storage Storage, logger *zap.Logger, assetKey string, cert *x509.Certificate, observed []byte) error {
-	return withStorageFolderLock(ctx, storage, logger, path.Dir(assetKey), func() error {
-		// A save could have completed since the scan. A different certificate
-		// must be evaluated on its own merits during a subsequent scan.
+func cleanupExpiredCertAsset(ctx context.Context, lt *lockTracker, storage Storage, logger *slog.Logger, assetKey string, cert *x509.Certificate, observed []byte) error {
+	folder := path.Dir(assetKey)
+	return withStorageFolderLock(ctx, lt, storage, logger, folder, func() error {
 		current, err := storage.Load(ctx, assetKey)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -939,12 +931,25 @@ func cleanupExpiredCertAsset(ctx context.Context, storage Storage, logger *zap.L
 		}
 
 		logger.Info("certificate expired beyond grace period; cleaning up",
-			zap.String("asset_key", assetKey), zap.Duration("expired_for", time.Since(expiresAt(cert))))
+			slog.String("asset_key", assetKey),
+			slog.Duration("expired_for", time.Since(expiresAt(cert))))
 		base := strings.TrimSuffix(assetKey, ".crt")
-		// Remove the certificate last so a later scan can retry partial cleanup.
+
+		// Remove any additive alternate chain files (<base>.alt.*.pem) too.
+		if assets, err := storage.List(ctx, folder, false); err == nil {
+			altPrefix := base + ".alt."
+			for _, k := range assets {
+				if strings.HasPrefix(k, altPrefix) && strings.HasSuffix(k, ".pem") {
+					if delErr := storage.Delete(ctx, k); delErr != nil && !errors.Is(delErr, fs.ErrNotExist) {
+						logger.Error("deleting expired alternate chain asset", slog.String("asset_key", k), slog.Any("error", delErr))
+					}
+				}
+			}
+		}
+
 		for _, key := range []string{base + ".json", base + ".key", assetKey} {
 			if err := storage.Delete(ctx, key); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				logger.Error("deleting expired certificate asset", zap.String("asset_key", key), zap.Error(err))
+				logger.Error("deleting expired certificate asset", slog.String("asset_key", key), slog.Any("error", err))
 				break
 			}
 		}
@@ -952,99 +957,74 @@ func cleanupExpiredCertAsset(ctx context.Context, storage Storage, logger *zap.L
 	})
 }
 
-// forceRenew forcefully renews cert and replaces it in the cache, and returns the new certificate. It is intended
-// for use primarily in the case of cert revocation. This MUST NOT be called within a lock on cfg.certCacheMu.
-func (cfg *Config) forceRenew(ctx context.Context, logger *zap.Logger, cert Certificate) (Certificate, error) {
+func (m *Manager) forceRenew(ctx context.Context, p *Policy, spec resolvedCertSpec, logger *slog.Logger, cert Certificate) (Certificate, error) {
 	if cert.ocsp != nil && cert.ocsp.Status == ocsp.Revoked {
-		logger.Warn("OCSP status for managed certificate is REVOKED; attempting to replace with new certificate",
-			zap.Strings("identifiers", cert.Names),
-			zap.Time("expiration", expiresAt(cert.Leaf)))
+		logger.Warn("OCSP status for managed certificate is REVOKED; replacing",
+			slog.Any("identifiers", cert.Names),
+			slog.Time("expiration", expiresAt(cert.Leaf)))
 	} else {
 		logger.Warn("forcefully renewing certificate",
-			zap.Strings("identifiers", cert.Names),
-			zap.Time("expiration", expiresAt(cert.Leaf)))
+			slog.Any("identifiers", cert.Names),
+			slog.Time("expiration", expiresAt(cert.Leaf)))
 	}
 
 	renewName := cert.Names[0]
-
-	// if revoked for key compromise, we can't be sure whether the storage of
-	// the key is still safe; however, we KNOW the old key is not safe, and we
-	// can only hope by the time of revocation that storage has been secured;
-	// key management is not something we want to get into, but in this case
-	// it seems prudent to replace the key - and since renewal requires reuse
-	// of a prior key, we can't do a "renew" to replace the cert if we need a
-	// new key, so we'll have to do an obtain instead
 	var obtainInsteadOfRenew bool
 	if cert.ocsp != nil && cert.ocsp.RevocationReason == acme.ReasonKeyCompromise {
-		err := cfg.moveCompromisedPrivateKey(ctx, cert, logger)
-		if err != nil {
+		if err := m.moveCompromisedPrivateKey(ctx, p, cert, logger); err != nil {
 			logger.Error("could not remove compromised private key from use",
-				zap.Strings("identifiers", cert.Names),
-				zap.String("issuer_key", cert.issuerKey),
-				zap.Error(err))
+				slog.Any("identifiers", cert.Names),
+				slog.String("issuer_key", cert.issuerKey),
+				slog.Any("error", err))
 		}
 		obtainInsteadOfRenew = true
 	}
 
 	var err error
 	if obtainInsteadOfRenew {
-		err = cfg.ObtainCertAsync(ctx, renewName)
+		err = m.obtainSpec(ctx, p, spec, renewName, true, false)
 	} else {
-		// notice that we force renewal; otherwise, it might see that the
-		// certificate isn't close to expiring and return, but we really
-		// need a replacement certificate! see issue #4191
-		err = cfg.RenewCertAsync(ctx, renewName, true)
+		err = m.renewStoredCert(ctx, p, spec, renewName, true, false, true, false, nil)
 	}
 	if err != nil {
 		if cert.ocsp != nil && cert.ocsp.Status == ocsp.Revoked {
-			// probably better to not serve a revoked certificate at all
-			logger.Error("unable to obtain new to certificate after OCSP status of REVOKED; removing from cache",
-				zap.Strings("identifiers", cert.Names),
-				zap.Error(err))
-			cfg.certCache.mu.Lock()
-			cfg.certCache.removeCertificate(cert)
-			cfg.certCache.mu.Unlock()
+			logger.Error("unable to replace revoked certificate; removing from cache",
+				slog.Any("identifiers", cert.Names),
+				slog.Any("error", err))
+			m.cacheMu.Lock()
+			m.removeCertificateLocked(cert)
+			m.cacheMu.Unlock()
 		}
 		return cert, fmt.Errorf("unable to forcefully get new certificate for %v: %w", cert.Names, err)
 	}
-
-	return cfg.reloadManagedCertificate(ctx, cert)
+	return m.reloadManagedCertificate(ctx, p, spec, cert)
 }
 
-// moveCompromisedPrivateKey moves the private key for cert to a ".compromised" file
-// by copying the data to the new file, then deleting the old one.
-func (cfg *Config) moveCompromisedPrivateKey(ctx context.Context, cert Certificate, logger *zap.Logger) error {
+func (m *Manager) moveCompromisedPrivateKey(ctx context.Context, p *Policy, cert Certificate, logger *slog.Logger) error {
+	storage := m.storageFor(p)
+	gt := m.groundTruthStorageFor(p)
 	privKeyStorageKey := StorageKeys.SitePrivateKey(cert.issuerKey, cert.Names[0])
 
-	privKeyPEM, err := cfg.Storage.Load(ctx, privKeyStorageKey)
+	privKeyPEM, err := storage.Load(ctx, privKeyStorageKey)
 	if err != nil {
 		return err
 	}
 
-	compromisedPrivKeyStorageKey := privKeyStorageKey + ".compromised"
-	err = cfg.Storage.Store(ctx, compromisedPrivKeyStorageKey, privKeyPEM)
-	if err != nil {
-		// better safe than sorry: as a last resort, try deleting the key so it won't be reused
-		cfg.groundTruthStorage().Delete(ctx, privKeyStorageKey)
+	compromisedKey := privKeyStorageKey + ".compromised"
+	if err := storage.Store(ctx, compromisedKey, privKeyPEM); err != nil {
+		_ = gt.Delete(ctx, privKeyStorageKey)
 		return err
 	}
-
-	// delete through the cert storage so the local cache lets go of it too
-	err = cfg.groundTruthStorage().Delete(ctx, privKeyStorageKey)
-	if err != nil {
+	if err := gt.Delete(ctx, privKeyStorageKey); err != nil {
 		return err
 	}
-
 	logger.Info("removed certificate's compromised private key from use",
-		zap.String("storage_path", compromisedPrivKeyStorageKey),
-		zap.Strings("identifiers", cert.Names),
-		zap.String("issuer_key", cert.issuerKey))
-
+		slog.String("storage_path", compromisedKey),
+		slog.Any("identifiers", cert.Names),
+		slog.String("issuer_key", cert.issuerKey))
 	return nil
 }
 
-// certShouldBeForceRenewed returns true if cert should be forcefully renewed
-// (like if it is revoked according to its OCSP response).
 func certShouldBeForceRenewed(cert Certificate) bool {
 	return cert.managed &&
 		len(cert.Names) > 0 &&
@@ -1054,30 +1034,15 @@ func certShouldBeForceRenewed(cert Certificate) bool {
 
 type certList []Certificate
 
-// insert appends cert to the list if it is not already in the list.
-// Efficiency: O(n)
-func (certs *certList) insert(cert Certificate) {
-	for _, c := range *certs {
-		if c.hash == cert.hash {
-			return
-		}
-	}
-	*certs = append(*certs, cert)
-}
-
 const (
-	// DefaultRenewCheckInterval is how often to check certificates for expiration.
-	// Scans are very lightweight, so this can be semi-frequent. This default should
-	// be smaller than <Minimum Cert Lifetime>*DefaultRenewalWindowRatio/3, which
-	// gives certificates plenty of chance to be renewed on time.
+	// DefaultRenewCheckInterval is how often background maintenance checks
+	// certificates for expiration, ARI updates, and optional alternates.
 	DefaultRenewCheckInterval = 10 * time.Minute
 
-	// DefaultRenewalWindowRatio is how much of a certificate's lifetime becomes the
-	// renewal window. The renewal window is the span of time at the end of the
-	// certificate's validity period in which it should be renewed. A default value
-	// of ~1/3 is pretty safe and recommended for most certificates.
+	// DefaultRenewalWindowRatio is the fraction of lifetime at the end of a
+	// certificate's validity during which it is renewed (default 1/3).
 	DefaultRenewalWindowRatio = 1.0 / 3.0
 
-	// DefaultOCSPCheckInterval is how often to check if OCSP stapling needs updating.
+	// DefaultOCSPCheckInterval is how often OCSP staples are checked.
 	DefaultOCSPCheckInterval = 1 * time.Hour
 )

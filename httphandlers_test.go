@@ -17,14 +17,11 @@ package certmagic
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"sync"
 	"testing"
-
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
-	"go.uber.org/zap/zaptest/observer"
 )
 
 type loadResultStorage struct {
@@ -37,27 +34,26 @@ func (s loadResultStorage) Load(context.Context, string) ([]byte, error) {
 	return s.data, s.err
 }
 
+type captureLogHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *captureLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *captureLogHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	h.records = append(h.records, r.Clone())
+	h.mu.Unlock()
+	return nil
+}
+func (h *captureLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureLogHandler) WithGroup(string) slog.Handler      { return h }
+
 func TestHTTPChallengeHandlerNoOp(t *testing.T) {
-	am := &ACMEIssuer{CA: "https://example.com/acme/directory", Logger: defaultTestLogger}
-	testConfig := &Config{
-		Issuers:   []Issuer{am},
-		Storage:   &FileStorage{Path: "./_testdata_tmp"},
-		Logger:    defaultTestLogger,
-		certCache: new(Cache),
-	}
-	am.config = testConfig
+	am := &ACMEIssuer{CA: "https://example.com/acme/directory"}
+	mgr := newTestManager(t, Options{Policy: Policy{Issuers: []Issuer{am}}})
 
-	testStorageDir := testConfig.Storage.(*FileStorage).Path
-	defer func() {
-		err := os.RemoveAll(testStorageDir)
-		if err != nil {
-			t.Fatalf("Could not remove temporary storage directory (%s): %v", testStorageDir, err)
-		}
-	}()
-
-	// try base paths and host names that aren't
-	// handled by this handler
-	for _, url := range []string{
+	for _, u := range []string{
 		"http://localhost/",
 		"http://localhost/foo.html",
 		"http://localhost/.git",
@@ -65,13 +61,13 @@ func TestHTTPChallengeHandlerNoOp(t *testing.T) {
 		"http://localhost/.well-known/acme-challenging",
 		"http://other/.well-known/acme-challenge/foo",
 	} {
-		req, err := http.NewRequest("GET", url, nil)
+		req, err := http.NewRequest("GET", u, nil)
 		if err != nil {
-			t.Fatalf("Could not craft request, got error: %v", err)
+			t.Fatal(err)
 		}
 		rw := httptest.NewRecorder()
-		if am.HandleHTTPChallenge(rw, req) {
-			t.Errorf("Got true with this URL, but shouldn't have: %s", url)
+		if mgr.HandleHTTPChallenge(rw, req) {
+			t.Errorf("got true for %s, want false", u)
 		}
 	}
 }
@@ -81,12 +77,12 @@ func TestHTTPChallengeLookupLogLevel(t *testing.T) {
 		name          string
 		storage       Storage
 		cancelRequest bool
-		wantLevel     zapcore.Level
+		wantLevel     slog.Level
 	}{
 		{
 			name:      "no active challenge",
 			storage:   &memoryStorage{},
-			wantLevel: zap.DebugLevel,
+			wantLevel: slog.LevelDebug,
 		},
 		{
 			name: "empty challenge data",
@@ -94,7 +90,7 @@ func TestHTTPChallengeLookupLogLevel(t *testing.T) {
 				Storage: &memoryStorage{},
 				data:    []byte{},
 			},
-			wantLevel: zap.WarnLevel,
+			wantLevel: slog.LevelWarn,
 		},
 		{
 			name: "request canceled",
@@ -103,7 +99,7 @@ func TestHTTPChallengeLookupLogLevel(t *testing.T) {
 				err:     context.Canceled,
 			},
 			cancelRequest: true,
-			wantLevel:     zap.DebugLevel,
+			wantLevel:     slog.LevelDebug,
 		},
 		{
 			name: "storage operation canceled",
@@ -111,7 +107,7 @@ func TestHTTPChallengeLookupLogLevel(t *testing.T) {
 				Storage: &memoryStorage{},
 				err:     context.Canceled,
 			},
-			wantLevel: zap.WarnLevel,
+			wantLevel: slog.LevelWarn,
 		},
 		{
 			name: "storage failure",
@@ -119,22 +115,18 @@ func TestHTTPChallengeLookupLogLevel(t *testing.T) {
 				Storage: &memoryStorage{},
 				err:     errors.New("storage unavailable"),
 			},
-			wantLevel: zap.WarnLevel,
+			wantLevel: slog.LevelWarn,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			core, logs := observer.New(zap.DebugLevel)
-			logger := zap.New(core)
+			handler := &captureLogHandler{}
+			logger := slog.New(handler)
 			am := &ACMEIssuer{
 				CA:     "https://example.com/acme/directory",
 				Logger: logger,
 			}
-			am.config = &Config{
-				Issuers: []Issuer{am},
-				Storage: tt.storage,
-				Logger:  logger,
-			}
+			env := IssuerEnv{Storage: tt.storage, Logger: logger}
 
 			req := httptest.NewRequest(
 				http.MethodGet,
@@ -146,16 +138,21 @@ func TestHTTPChallengeLookupLogLevel(t *testing.T) {
 				cancel()
 				req = req.WithContext(ctx)
 			}
-			if am.HandleHTTPChallenge(httptest.NewRecorder(), req) {
+			if am.HandleHTTPChallenge(httptest.NewRecorder(), req, env) {
 				t.Fatal("expected challenge request not to be handled")
 			}
 
-			entries := logs.FilterMessage("looking up info for HTTP challenge").All()
-			if len(entries) != 1 {
-				t.Fatalf("expected one challenge lookup log, got %d", len(entries))
+			var matched []slog.Record
+			for _, rec := range handler.records {
+				if rec.Message == "looking up info for HTTP challenge" {
+					matched = append(matched, rec)
+				}
 			}
-			if entries[0].Level != tt.wantLevel {
-				t.Fatalf("expected log level %s, got %s", tt.wantLevel, entries[0].Level)
+			if len(matched) != 1 {
+				t.Fatalf("expected 1 challenge lookup log, got %d", len(matched))
+			}
+			if matched[0].Level != tt.wantLevel {
+				t.Fatalf("got log level %s, want %s", matched[0].Level, tt.wantLevel)
 			}
 		})
 	}

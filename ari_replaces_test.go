@@ -19,10 +19,11 @@ import (
 	"time"
 
 	"github.com/mholt/acmez/v3/acme"
-	"go.uber.org/zap"
 )
 
 type ariWrappedIssuer struct{ Issuer }
+
+func (w *ariWrappedIssuer) Unwrap() Issuer { return w.Issuer }
 
 func TestRenewCertARIReplaces(t *testing.T) {
 	for _, tc := range []struct {
@@ -31,7 +32,6 @@ func TestRenewCertARIReplaces(t *testing.T) {
 		differentCA  bool
 		disableARI   bool
 		testCA       bool
-		attempts     int
 		wantReplaces bool
 	}{
 		{name: "direct", wantReplaces: true},
@@ -40,14 +40,11 @@ func TestRenewCertARIReplaces(t *testing.T) {
 		{name: "wrapped different CA", wrapped: true, differentCA: true},
 		{name: "ARI disabled", wrapped: true, disableARI: true},
 		{name: "test CA", wrapped: true, testCA: true},
-		{name: "second retry", wrapped: true, attempts: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			if tc.attempts != 0 {
-				ctx = context.WithValue(ctx, AttemptsCtxKey, &tc.attempts)
-			}
+
 			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 			if err != nil {
 				t.Fatal(err)
@@ -92,7 +89,6 @@ func TestRenewCertARIReplaces(t *testing.T) {
 						http.Error(w, err.Error(), http.StatusBadRequest)
 						return
 					}
-					var err error
 					payload, err = base64.RawURLEncoding.DecodeString(jws.Payload)
 					if err != nil {
 						t.Error(err)
@@ -160,8 +156,13 @@ func TestRenewCertARIReplaces(t *testing.T) {
 			}))
 			defer server.Close()
 
-			cfg := newWithCache(new(Cache), Config{Storage: &FileStorage{Path: t.TempDir()}, Logger: zap.NewNop(), DisableARI: tc.disableARI})
-			am := NewACMEIssuer(cfg, ACMEIssuer{CA: server.URL + "/directory", Email: "test@example.test", Agreed: true, Logger: zap.NewNop()})
+			am := &ACMEIssuer{
+				CA: server.URL + "/directory",
+				Account: ACMEAccountConfig{
+					Email:  "test@example.test",
+					Agreed: true,
+				},
+			}
 			if tc.testCA {
 				am.TestCA = am.CA
 			}
@@ -169,22 +170,31 @@ func TestRenewCertARIReplaces(t *testing.T) {
 			if tc.wrapped {
 				issuer = &ariWrappedIssuer{Issuer: am}
 			}
-			cfg.Issuers = []Issuer{issuer}
+
+			policy := Policy{
+				Issuers:    []Issuer{issuer},
+				DisableARI: tc.disableARI,
+			}
+			mgr := newTestManager(t, Options{Policy: policy})
+
 			previousCA := am.CA
 			if tc.differentCA {
 				previousCA = server.URL + "/other-directory"
 			}
-			err = cfg.saveCertResource(ctx, issuer, CertificateResource{
-				SANs: []string{"example.test"}, PrivateKeyPEM: keyPEM,
+			err = mgr.saveCertResource(ctx, &policy, issuer.IssuerKey(), CertificateResource{
+				SANs:           []string{"example.test"},
+				PrivateKeyPEM:  keyPEM,
 				CertificatePEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: oldDER}),
 				IssuerData:     mustJSON(acme.Certificate{CA: previousCA}),
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := cfg.RenewCertSync(ctx, "example.test", false); err != nil {
+
+			if _, err := mgr.Renew(ctx, "example.test"); err != nil {
 				t.Fatal(err)
 			}
+
 			var replaces string
 			select {
 			case replaces = <-orders:
@@ -198,7 +208,8 @@ func TestRenewCertARIReplaces(t *testing.T) {
 			if replaces != want {
 				t.Errorf("newOrder replaces = %q, want %q", replaces, want)
 			}
-			stored, err := cfg.loadCertResource(ctx, issuer, "example.test", cfg.Storage)
+
+			stored, err := mgr.loadCertResource(ctx, &policy, issuer, "", "example.test", mgr.storageFor(&policy))
 			if err != nil {
 				t.Fatal(err)
 			}

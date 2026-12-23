@@ -1,17 +1,27 @@
+// Copyright 2015 Matthew Holt
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package certmagic
 
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"runtime"
 	"sync"
 	"time"
-
-	"go.uber.org/zap"
 )
-
-var jm = &jobManager{maxConcurrentJobs: 1000}
 
 type jobManager struct {
 	mu                sync.Mutex
@@ -21,30 +31,40 @@ type jobManager struct {
 	names             map[string]struct{}
 }
 
+func newJobManager(maxConcurrentJobs int) *jobManager {
+	if maxConcurrentJobs <= 0 {
+		maxConcurrentJobs = 1000
+	}
+	return &jobManager{
+		maxConcurrentJobs: maxConcurrentJobs,
+		names:             make(map[string]struct{}),
+	}
+}
+
 type namedJob struct {
 	name   string
 	job    func() error
-	logger *zap.Logger
+	logger *slog.Logger
 }
 
-// Submit enqueues the given job with the given name. If name is non-empty
-// and a job with the same name is already enqueued or running, this is a
-// no-op. If name is empty, no duplicate prevention will occur. The job
-// manager will then run this job as soon as it is able.
-func (jm *jobManager) Submit(logger *zap.Logger, name string, job func() error) {
+// Submit enqueues job with the given deduplication name. If name is non-empty
+// and a job with the same name is already queued or running, Submit is a no-op.
+func (jm *jobManager) Submit(logger *slog.Logger, name string, job func() error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	jm.mu.Lock()
 	defer jm.mu.Unlock()
 	if jm.names == nil {
 		jm.names = make(map[string]struct{})
 	}
 	if name != "" {
-		// prevent duplicate jobs
 		if _, ok := jm.names[name]; ok {
 			return
 		}
 		jm.names[name] = struct{}{}
 	}
-	jm.queue = append(jm.queue, namedJob{name, job, logger})
+	jm.queue = append(jm.queue, namedJob{name: name, job: job, logger: logger})
 	if jm.activeWorkers < jm.maxConcurrentJobs {
 		jm.activeWorkers++
 		go jm.worker()
@@ -56,12 +76,10 @@ func (jm *jobManager) worker() {
 		if err := recover(); err != nil {
 			buf := make([]byte, stackTraceBufferSize)
 			buf = buf[:runtime.Stack(buf, false)]
-			log.Printf("panic: certificate worker: %v\n%s", err, buf)
+			slog.Default().Error("panic in certificate worker",
+				slog.Any("panic", err),
+				slog.String("stack", string(buf)))
 		}
-		// Decrement activeWorkers here (rather than inline at the
-		// queue-empty branch) so that the counter is correctly released
-		// even when the worker exits via a recovered panic. Otherwise the
-		// counter drifts upward and eventually no new workers ever spawn.
 		jm.mu.Lock()
 		jm.activeWorkers--
 		jm.mu.Unlock()
@@ -76,10 +94,7 @@ func (jm *jobManager) worker() {
 		next := jm.queue[0]
 		jm.queue = jm.queue[1:]
 		jm.mu.Unlock()
-		// Run the job inside a closure so that the name is always removed
-		// from jm.names, even if the job panics. Otherwise the name would
-		// stay in the in-flight set and future Submit() calls for the same
-		// name would be silently dropped until process restart.
+
 		func() {
 			defer func() {
 				if next.name != "" {
@@ -89,27 +104,22 @@ func (jm *jobManager) worker() {
 				}
 			}()
 			if err := next.job(); err != nil {
-				next.logger.Error("job failed", zap.Error(err))
+				next.logger.Error("job failed", slog.Any("error", err))
 			}
 		}()
 	}
 }
 
-// renewalBackoff tracks, per certificate name, when the next renewal
-// attempt driven by the periodic maintenance loop is allowed to run. It
-// exists so that queueRenewalTask can make a single renewal attempt per
-// call (via renewCertOnce) instead of submitting a job to jm that loops
-// internally through retryIntervals for up to maxRetryDuration -- which
-// would otherwise occupy jm's dedup slot for that name and cause
-// subsequent maintenance ticks to silently no-op via jm.Submit until the
-// long-lived job's own internal sleep happens to wake up (up to 6 hours
-// later). By moving the schedule here, the periodic maintenance tick
-// (which already runs every RenewCheckInterval and only proceeds if the
-// certificate still needs renewal) becomes the actual retry driver, while
-// still following the same backoff schedule as doWithRetry.
+// renewalBackoff tracks per-slot retry backoff for periodic background renewals.
 type renewalBackoff struct {
 	mu    sync.Mutex
 	state map[string]*renewalBackoffState
+}
+
+func newRenewalBackoff() *renewalBackoff {
+	return &renewalBackoff{
+		state: make(map[string]*renewalBackoffState),
+	}
 }
 
 type renewalBackoffState struct {
@@ -118,17 +128,10 @@ type renewalBackoffState struct {
 	firstAttempt time.Time
 }
 
-var renewalRetrySchedule = &renewalBackoff{}
-
-// readyFor reports whether name is currently allowed to attempt a renewal.
-// It is always true for a name with no recorded failure.
 func (rb *renewalBackoff) readyFor(name string) bool {
 	return rb.readyForAsOf(name, time.Now())
 }
 
-// readyForAsOf is like readyFor but evaluates readiness as of the given
-// time instead of time.Now(); it exists so tests can exercise the backoff
-// schedule without sleeping for real minutes/hours/days.
 func (rb *renewalBackoff) readyForAsOf(name string, asOf time.Time) bool {
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
@@ -139,14 +142,6 @@ func (rb *renewalBackoff) readyForAsOf(name string, asOf time.Time) bool {
 	return !asOf.Before(st.nextAttempt)
 }
 
-// recordFailure schedules the next allowed attempt for name using the same
-// retryIntervals/maxRetryDuration schedule as doWithRetry. It reports
-// whether the overall retry budget (maxRetryDuration since the first
-// recorded failure in this cycle) has been exhausted. If exhausted, the
-// backoff cycle for name is reset (mirroring doWithRetry's own behavior of
-// giving up and returning), so the next maintenance tick will attempt
-// immediately rather than being throttled forever; if the certificate still
-// needs renewal by then, a fresh backoff cycle begins.
 func (rb *renewalBackoff) recordFailure(name string, now time.Time) (exhausted bool) {
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
@@ -169,20 +164,17 @@ func (rb *renewalBackoff) recordFailure(name string, now time.Time) (exhausted b
 	return false
 }
 
-// clear forgets any recorded backoff state for name, e.g. after a
-// successful renewal or once the certificate no longer needs renewing.
 func (rb *renewalBackoff) clear(name string) {
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
 	delete(rb.state, name)
 }
 
-func doWithRetry(ctx context.Context, log *zap.Logger, f func(context.Context) error) error {
+func doWithRetry(ctx context.Context, log *slog.Logger, f func(ctx context.Context, attempt int) error) error {
+	if log == nil {
+		log = slog.Default()
+	}
 	var attempts int
-	ctx = context.WithValue(ctx, AttemptsCtxKey, &attempts)
-
-	// the initial intervalIndex is -1, signaling
-	// that we should not wait for the first attempt
 	start, intervalIndex := time.Now(), -1
 	var err error
 
@@ -195,9 +187,9 @@ func doWithRetry(ctx context.Context, log *zap.Logger, f func(context.Context) e
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return context.Canceled
+			return ctx.Err()
 		case <-timer.C:
-			err = f(ctx)
+			err = f(ctx, attempts)
 			attempts++
 			if err == nil || errors.Is(err, context.Canceled) {
 				return err
@@ -211,17 +203,17 @@ func doWithRetry(ctx context.Context, log *zap.Logger, f func(context.Context) e
 			}
 			if time.Since(start) < maxRetryDuration {
 				log.Error("will retry",
-					zap.Error(err),
-					zap.Int("attempt", attempts),
-					zap.Duration("retrying_in", retryIntervals[intervalIndex]),
-					zap.Duration("elapsed", time.Since(start)),
-					zap.Duration("max_duration", maxRetryDuration))
+					slog.Any("error", err),
+					slog.Int("attempt", attempts),
+					slog.Duration("retrying_in", retryIntervals[intervalIndex]),
+					slog.Duration("elapsed", time.Since(start)),
+					slog.Duration("max_duration", maxRetryDuration))
 			} else {
 				log.Error("final attempt; giving up",
-					zap.Error(err),
-					zap.Int("attempt", attempts),
-					zap.Duration("elapsed", time.Since(start)),
-					zap.Duration("max_duration", maxRetryDuration))
+					slog.Any("error", err),
+					slog.Int("attempt", attempts),
+					slog.Duration("elapsed", time.Since(start)),
+					slog.Duration("max_duration", maxRetryDuration))
 				return err
 			}
 		}
@@ -229,34 +221,12 @@ func doWithRetry(ctx context.Context, log *zap.Logger, f func(context.Context) e
 	return err
 }
 
-// ErrNoRetry is an error type which signals
-// to stop retries early.
+// ErrNoRetry wraps an error to signal that retries should stop early.
 type ErrNoRetry struct{ Err error }
 
-// Unwrap makes it so that e wraps e.Err.
 func (e ErrNoRetry) Unwrap() error { return e.Err }
 func (e ErrNoRetry) Error() string { return e.Err.Error() }
 
-type retryStateCtxKey struct{}
-
-// AttemptsCtxKey is the context key for the value
-// that holds the attempt counter. The value counts
-// how many times the operation has been attempted.
-// A value of 0 means first attempt.
-var AttemptsCtxKey retryStateCtxKey
-
-// retryIntervals are based on the idea of exponential
-// backoff, but weighed a little more heavily to the
-// front. We figure that intermittent errors would be
-// resolved after the first retry, but any errors after
-// that would probably require at least a few minutes
-// or hours to clear up: either for DNS to propagate, for
-// the administrator to fix their DNS or network config,
-// or some other external factor needs to change. We
-// chose intervals that we think will be most useful
-// without introducing unnecessary delay. The last
-// interval in this list will be used until the time
-// of maxRetryDuration has elapsed.
 var retryIntervals = []time.Duration{
 	1 * time.Minute,
 	2 * time.Minute,
@@ -285,6 +255,4 @@ var retryIntervals = []time.Duration{
 	6 * time.Hour, // repeat for up to maxRetryDuration
 }
 
-// maxRetryDuration is the maximum duration to try
-// doing retries using the above intervals.
 const maxRetryDuration = 24 * time.Hour * 30

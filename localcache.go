@@ -18,64 +18,49 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-
-	"go.uber.org/zap"
+	"log/slog"
 )
 
-// cachedStorage returns the Storage to use for a certificate's assets when
-// they are being loaded in order to serve the certificate. If a LocalCache
-// is configured, loads are answered from it whenever it has the asset.
-func (cfg *Config) cachedStorage() Storage {
-	return cfg.certStorage(true)
+// cachedStorage returns the Storage to use for loading certificate assets when
+// serving a certificate (reading through localCache if configured).
+func cachedStorage(storage, localCache Storage, logger *slog.Logger) Storage {
+	return certStorage(storage, localCache, true, logger)
 }
 
-// groundTruthStorage returns the Storage to use for a certificate's assets
-// when the caller has to observe what the rest of the cluster sees, such as
-// when renewing, issuing, or reloading a certificate that another instance
-// renewed. Loads go to Storage, but they still refresh the LocalCache with
-// what they read, so a stale local copy doesn't stay stale.
-func (cfg *Config) groundTruthStorage() Storage {
-	return cfg.certStorage(false)
+// groundTruthStorage returns the Storage to use when the caller must observe
+// authoritative cluster state (renewals, issuance, reloads), while still
+// refreshing localCache on reads and writes.
+func groundTruthStorage(storage, localCache Storage, logger *slog.Logger) Storage {
+	return certStorage(storage, localCache, false, logger)
 }
 
-// certStorage returns the Storage to use for a certificate's assets: its
-// certificate, private key, and metadata files, and its OCSP staple. If a
-// LocalCache is configured, the returned Storage keeps it up to date with
-// everything it loads, stores, and deletes. Prefer calling cachedStorage or
-// groundTruthStorage, which name the two ways to use it.
-func (cfg *Config) certStorage(readLocal bool) Storage {
-	if cfg.LocalCache == nil {
-		return cfg.Storage
+func certStorage(storage, localCache Storage, readLocal bool, logger *slog.Logger) Storage {
+	if localCache == nil {
+		return storage
+	}
+	if logger == nil {
+		logger = slog.Default()
 	}
 	return localCacheStorage{
-		Storage:   cfg.Storage,
-		local:     cfg.LocalCache,
+		Storage:   storage,
+		local:     localCache,
 		readLocal: readLocal,
-		logger:    cfg.Logger,
+		logger:    logger,
 	}
 }
 
 // errUnusableCert means a certificate's assets were all loaded but do not make
 // a usable certificate: they don't parse, or the certificate and private key
-// don't belong together. Read through a LocalCache, that is what a write torn
-// between its files looks like, so reading them from Storage instead is worth
-// one try; other errors -- assets that are absent, or storage that is
-// unavailable -- say nothing about the local cache.
+// don't belong together.
 var errUnusableCert = errors.New("unusable certificate")
 
 // localCacheStorage is a Storage that keeps a node-local copy of the items
-// it reads from and writes to the embedded, authoritative Storage. Only
-// Load, Store, and Delete are cached; everything else -- notably Exists,
-// List, and locking -- goes straight to the authoritative Storage, since
-// those are how instances coordinate with each other.
-//
-// The local cache is only an optimization, so its errors are logged rather
-// than returned.
+// it reads from and writes to the embedded, authoritative Storage.
 type localCacheStorage struct {
 	Storage
 	local     Storage
 	readLocal bool
-	logger    *zap.Logger
+	logger    *slog.Logger
 }
 
 func (ls localCacheStorage) Load(ctx context.Context, key string) ([]byte, error) {
@@ -86,8 +71,8 @@ func (ls localCacheStorage) Load(ctx context.Context, key string) ([]byte, error
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
 			ls.logger.Warn("loading from local cache; falling back to storage",
-				zap.String("key", key),
-				zap.Error(err))
+				slog.String("key", key),
+				slog.Any("error", err))
 		}
 	}
 	value, err := ls.Storage.Load(ctx, key)
@@ -107,16 +92,13 @@ func (ls localCacheStorage) Store(ctx context.Context, key string, value []byte)
 	return nil
 }
 
-// Delete evicts key from the local cache even if deleting it from the
-// authoritative Storage failed, so that we don't keep serving something
-// that was meant to be deleted.
 func (ls localCacheStorage) Delete(ctx context.Context, key string) error {
 	err := ls.Storage.Delete(ctx, key)
 	localErr := ls.local.Delete(ctx, key)
 	if localErr != nil && !errors.Is(localErr, fs.ErrNotExist) {
 		ls.logger.Warn("deleting from local cache",
-			zap.String("key", key),
-			zap.Error(localErr))
+			slog.String("key", key),
+			slog.Any("error", localErr))
 	}
 	return err
 }
@@ -125,8 +107,8 @@ func (ls localCacheStorage) cacheLocally(ctx context.Context, key string, value 
 	err := ls.local.Store(ctx, key, value)
 	if err != nil {
 		ls.logger.Warn("storing in local cache",
-			zap.String("key", key),
-			zap.Error(err))
+			slog.String("key", key),
+			slog.Any("error", err))
 	}
 }
 

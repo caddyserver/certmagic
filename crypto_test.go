@@ -20,7 +20,6 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
-	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
@@ -31,30 +30,25 @@ import (
 )
 
 func TestEncodeDecodeRSAPrivateKey(t *testing.T) {
-	privateKey, err := rsa.GenerateKey(rand.Reader, 128) // make tests faster; small key size OK for testing
+	privateKey, err := rsa.GenerateKey(rand.Reader, 128)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// test save
 	savedBytes, err := PEMEncodePrivateKey(privateKey)
 	if err != nil {
 		t.Fatal("error saving private key:", err)
 	}
 
-	// test load
 	loadedKey, err := PEMDecodePrivateKey(savedBytes)
 	if err != nil {
 		t.Error("error loading private key:", err)
 	}
 
-	// test load (should fail)
-	_, err = PEMDecodePrivateKey(savedBytes[2:])
-	if err == nil {
+	if _, err = PEMDecodePrivateKey(savedBytes[2:]); err == nil {
 		t.Error("loading private key should have failed")
 	}
 
-	// verify loaded key is correct
 	if !privateKeysSame(privateKey, loadedKey) {
 		t.Error("Expected key bytes to be the same, but they weren't")
 	}
@@ -66,81 +60,136 @@ func TestSaveAndLoadECCPrivateKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// test save
 	savedBytes, err := PEMEncodePrivateKey(privateKey)
 	if err != nil {
 		t.Fatal("error saving private key:", err)
 	}
 
-	// test load
 	loadedKey, err := PEMDecodePrivateKey(savedBytes)
 	if err != nil {
 		t.Error("error loading private key:", err)
 	}
 
-	// verify loaded key is correct
 	if !privateKeysSame(privateKey, loadedKey) {
 		t.Error("Expected key bytes to be the same, but they weren't")
 	}
 }
 
-// privateKeysSame compares the bytes of a and b and returns true if they are the same.
 func privateKeysSame(a, b crypto.PrivateKey) bool {
 	return bytes.Equal(privateKeyBytes(a), privateKeyBytes(b))
 }
 
-// privateKeyBytes returns the bytes of DER-encoded key.
 func privateKeyBytes(key crypto.PrivateKey) []byte {
-	var keyBytes []byte
-	switch key := key.(type) {
-	case *rsa.PrivateKey:
-		keyBytes = x509.MarshalPKCS1PrivateKey(key)
-	case *ecdsa.PrivateKey:
-		keyBytes, _ = x509.MarshalECPrivateKey(key)
-	case ed25519.PrivateKey:
-		return key
-	}
+	keyBytes, _ := x509.MarshalPKCS8PrivateKey(key)
 	return keyBytes
 }
 
-// testTwoIssuerConfig returns a config with a preferred and a fallback issuer,
-// as one would have for failover between two CAs.
-func testTwoIssuerConfig(t *testing.T) (*Config, *ACMEIssuer, *ACMEIssuer, *recordingStorage) {
+func TestParseAndSupportedKeyTypes(t *testing.T) {
+	supported := SupportedKeyTypes()
+	if len(supported) != 11 {
+		t.Fatalf("len(SupportedKeyTypes()) = %d, want 11", len(supported))
+	}
+	for _, kt := range supported {
+		parsed, err := ParseKeyType(string(kt))
+		if err != nil || parsed != kt {
+			t.Errorf("ParseKeyType(%q) = (%q, %v), want (%q, nil)", kt, parsed, err, kt)
+		}
+	}
+	for input, want := range map[string]KeyType{
+		"P-384":      P384,
+		"ecdsa-p521": P521,
+		"ML-DSA-44":  MLDSA44,
+		"ml_dsa_87":  MLDSA87,
+		" RSA-2048 ": RSA2048,
+	} {
+		got, err := ParseKeyType(input)
+		if err != nil || got != want {
+			t.Errorf("ParseKeyType(%q) = (%q, %v), want (%q, nil)", input, got, err, want)
+		}
+	}
+	if _, err := ParseKeyType("unknown"); err == nil {
+		t.Error("expected error for unknown key type")
+	}
+}
+
+func TestStandardKeyGeneratorAndMatches(t *testing.T) {
+	types := []KeyType{"", P256, P384, P521, ED25519, RSA2048, RSA3072}
+	keys := make(map[KeyType]crypto.PrivateKey, len(types))
+	for _, kt := range types {
+		priv, err := (StandardKeyGenerator{KeyType: kt}).GenerateKey()
+		if err != nil {
+			t.Fatalf("GenerateKey(%q): %v", kt, err)
+		}
+		keys[kt] = priv
+
+		encoded, err := PEMEncodePrivateKey(priv)
+		if err != nil {
+			t.Fatalf("PEMEncodePrivateKey(%q): %v", kt, err)
+		}
+		decoded, err := PEMDecodePrivateKey(encoded)
+		if err != nil {
+			t.Fatalf("PEMDecodePrivateKey(%q): %v", kt, err)
+		}
+		if !privateKeysSame(priv, decoded) {
+			t.Fatalf("round-tripped key mismatch for %q", kt)
+		}
+		if !keyMatchesSource(priv, StandardKeyGenerator{KeyType: kt}) {
+			t.Errorf("keyMatchesSource(%q, %q) = false, want true", kt, kt)
+		}
+		if !keyMatchesSource(priv, &StandardKeyGenerator{KeyType: kt}) {
+			t.Errorf("keyMatchesSource(%q, *%q) = false, want true", kt, kt)
+		}
+		if !keyMatchesSource(priv, nil) {
+			t.Errorf("keyMatchesSource(%q, nil) = false, want true", kt)
+		}
+	}
+
+	if !keyMatchesSource(keys[""], StandardKeyGenerator{KeyType: P384}) {
+		t.Error("default key should match P384")
+	}
+	if !keyMatchesSource(keys[P384], StandardKeyGenerator{KeyType: ""}) {
+		t.Error("P384 key should match default KeyType")
+	}
+	if keyMatchesSource(keys[P256], StandardKeyGenerator{KeyType: P384}) {
+		t.Error("P256 key should not match P384")
+	}
+	if keyMatchesSource(keys[P384], StandardKeyGenerator{KeyType: P521}) {
+		t.Error("P384 key should not match P521")
+	}
+	if keyMatchesSource(keys[RSA2048], StandardKeyGenerator{KeyType: RSA3072}) {
+		t.Error("RSA2048 key should not match RSA3072")
+	}
+	if keyMatchesSource(keys[ED25519], StandardKeyGenerator{KeyType: P384}) {
+		t.Error("ED25519 key should not match P384")
+	}
+}
+
+func testTwoIssuerManager(t *testing.T, loadFirstUsable bool) (*Manager, *Policy, *ACMEIssuer, *ACMEIssuer, *recordingStorage) {
 	t.Helper()
 
 	preferred := &ACMEIssuer{CA: "https://preferred.example.com/acme/directory"}
 	fallback := &ACMEIssuer{CA: "https://fallback.example.com/acme/directory"}
 	storage := &recordingStorage{Storage: &FileStorage{Path: t.TempDir()}}
-	cfg := &Config{
-		Issuers:            []Issuer{preferred, fallback},
-		Storage:            storage,
-		RenewalWindowRatio: DefaultRenewalWindowRatio,
-		Logger:             defaultTestLogger,
-		certCache: &Cache{
-			cache:      make(map[string]Certificate),
-			cacheIndex: make(map[string][]string),
-			logger:     defaultTestLogger,
-		},
+	policy := Policy{
+		Issuers:             []Issuer{preferred, fallback},
+		LoadFirstUsableCert: loadFirstUsable,
+		RenewalWindowRatio:  DefaultRenewalWindowRatio,
 	}
-	preferred.config = cfg
-	fallback.config = cfg
-
-	return cfg, preferred, fallback, storage
+	mgr := newTestManager(t, Options{
+		Storage: storage,
+		Policy:  policy,
+	})
+	return mgr, &policy, preferred, fallback, storage
 }
 
-// saveTestCertResource stores a certificate for domain from issuer, valid for
-// 90 days from notBefore.
-func saveTestCertResource(t *testing.T, cfg *Config, issuer Issuer, domain string, notBefore time.Time) {
+func saveTestCertResource(t *testing.T, mgr *Manager, p *Policy, issuer Issuer, domain string, notBefore time.Time) {
 	t.Helper()
-
-	err := cfg.saveCertResource(context.Background(), issuer, testIssuedCertResource(t, issuer, domain, notBefore))
+	err := mgr.saveCertResource(context.Background(), p, issuer.IssuerKey(), testIssuedCertResource(t, issuer, domain, notBefore))
 	if err != nil {
-		t.Fatalf("Expected no error saving cert resource, got: %v", err)
+		t.Fatalf("saving cert resource: %v", err)
 	}
 }
 
-// readAssetsOf reports whether storage was asked for any of the certificate
-// assets belonging to issuer.
 func readAssetsOf(storage *recordingStorage, issuer Issuer, domain string) bool {
 	prefix := StorageKeys.CertsSitePrefix(issuer.IssuerKey(), domain)
 	for _, call := range storage.calls {
@@ -155,90 +204,80 @@ func readAssetsOf(storage *recordingStorage, issuer Issuer, domain string) bool 
 }
 
 func TestLoadCertResourceAnyIssuerPrefersNewestByDefault(t *testing.T) {
-	cfg, preferred, fallback, storage := testTwoIssuerConfig(t)
+	mgr, p, preferred, fallback, storage := testTwoIssuerManager(t, false)
 	const domain = "example.com"
 	now := time.Now()
 
-	saveTestCertResource(t, cfg, preferred, domain, now.Add(-24*time.Hour))
-	saveTestCertResource(t, cfg, fallback, domain, now)
+	saveTestCertResource(t, mgr, p, preferred, domain, now.Add(-24*time.Hour))
+	saveTestCertResource(t, mgr, p, fallback, domain, now)
 
 	storage.calls = nil
-	certRes, err := cfg.loadCertResourceAnyIssuer(context.Background(), domain, cfg.Storage)
+	spec := mgr.specsForPolicy(t.Context(), p)[0]
+	certRes, err := mgr.loadCertResourceAnyIssuer(context.Background(), p, spec, domain, storage)
 	if err != nil {
-		t.Fatalf("Expected no error loading cert resource, got: %v", err)
+		t.Fatalf("loadCertResourceAnyIssuer: %v", err)
 	}
-
 	if certRes.issuerKey != fallback.IssuerKey() {
-		t.Errorf("Expected the newest certificate, from %s, got one from %s", fallback.IssuerKey(), certRes.issuerKey)
+		t.Errorf("got issuer %s, want %s", certRes.issuerKey, fallback.IssuerKey())
 	}
 	if !readAssetsOf(storage, fallback, domain) {
-		t.Error("Expected all issuers to be read when LoadFirstUsableCert is not set")
+		t.Error("expected all issuers to be read when LoadFirstUsableCert is not set")
 	}
 }
 
 func TestLoadFirstUsableCertSkipsLaterIssuers(t *testing.T) {
-	cfg, preferred, fallback, storage := testTwoIssuerConfig(t)
-	cfg.LoadFirstUsableCert = true
+	mgr, p, preferred, fallback, storage := testTwoIssuerManager(t, true)
 	const domain = "example.com"
 	now := time.Now()
 
-	// the fallback's certificate is newer, so it is the one that would win
-	// without LoadFirstUsableCert
-	saveTestCertResource(t, cfg, preferred, domain, now.Add(-24*time.Hour))
-	saveTestCertResource(t, cfg, fallback, domain, now)
+	saveTestCertResource(t, mgr, p, preferred, domain, now.Add(-24*time.Hour))
+	saveTestCertResource(t, mgr, p, fallback, domain, now)
 
 	storage.calls = nil
-	certRes, err := cfg.loadCertResourceAnyIssuer(context.Background(), domain, cfg.Storage)
+	spec := mgr.specsForPolicy(t.Context(), p)[0]
+	certRes, err := mgr.loadCertResourceAnyIssuer(context.Background(), p, spec, domain, storage)
 	if err != nil {
-		t.Fatalf("Expected no error loading cert resource, got: %v", err)
+		t.Fatalf("loadCertResourceAnyIssuer: %v", err)
 	}
-
 	if certRes.issuerKey != preferred.IssuerKey() {
-		t.Errorf("Expected the certificate from %s, got one from %s", preferred.IssuerKey(), certRes.issuerKey)
+		t.Errorf("got issuer %s, want %s", certRes.issuerKey, preferred.IssuerKey())
 	}
 	if readAssetsOf(storage, fallback, domain) {
-		t.Error("Expected the fallback issuer's assets not to be read")
+		t.Error("expected fallback issuer assets not to be read")
 	}
 }
 
-// The preferred certificate has to be one we would serve as-is for its issuer
-// to end the search; otherwise a newer certificate from a later issuer is
-// still the better one to serve.
 func TestLoadFirstUsableCertLooksPastCertNeedingRenewal(t *testing.T) {
-	cfg, preferred, fallback, storage := testTwoIssuerConfig(t)
-	cfg.LoadFirstUsableCert = true
+	mgr, p, preferred, fallback, storage := testTwoIssuerManager(t, true)
 	const domain = "example.com"
 	now := time.Now()
 
-	saveTestCertResource(t, cfg, preferred, domain, now.Add(-85*24*time.Hour))
-	saveTestCertResource(t, cfg, fallback, domain, now)
+	saveTestCertResource(t, mgr, p, preferred, domain, now.Add(-85*24*time.Hour))
+	saveTestCertResource(t, mgr, p, fallback, domain, now)
 
 	storage.calls = nil
-	certRes, err := cfg.loadCertResourceAnyIssuer(context.Background(), domain, cfg.Storage)
+	spec := mgr.specsForPolicy(t.Context(), p)[0]
+	certRes, err := mgr.loadCertResourceAnyIssuer(context.Background(), p, spec, domain, storage)
 	if err != nil {
-		t.Fatalf("Expected no error loading cert resource, got: %v", err)
+		t.Fatalf("loadCertResourceAnyIssuer: %v", err)
 	}
-
 	if certRes.issuerKey != fallback.IssuerKey() {
-		t.Errorf("Expected the newest certificate, from %s, got one from %s", fallback.IssuerKey(), certRes.issuerKey)
+		t.Errorf("got issuer %s, want %s", certRes.issuerKey, fallback.IssuerKey())
 	}
 }
 
-// A certificate obtained during failover lives under an issuer that is not the
-// preferred one, and still has to be found.
 func TestLoadFirstUsableCertFindsFailoverCert(t *testing.T) {
-	cfg, _, fallback, _ := testTwoIssuerConfig(t)
-	cfg.LoadFirstUsableCert = true
+	mgr, p, _, fallback, storage := testTwoIssuerManager(t, true)
 	const domain = "example.com"
 
-	saveTestCertResource(t, cfg, fallback, domain, time.Now())
+	saveTestCertResource(t, mgr, p, fallback, domain, time.Now())
 
-	certRes, err := cfg.loadCertResourceAnyIssuer(context.Background(), domain, cfg.Storage)
+	spec := mgr.specsForPolicy(t.Context(), p)[0]
+	certRes, err := mgr.loadCertResourceAnyIssuer(context.Background(), p, spec, domain, storage)
 	if err != nil {
-		t.Fatalf("Expected no error loading cert resource, got: %v", err)
+		t.Fatalf("loadCertResourceAnyIssuer: %v", err)
 	}
-
 	if certRes.issuerKey != fallback.IssuerKey() {
-		t.Errorf("Expected the certificate from %s, got one from %s", fallback.IssuerKey(), certRes.issuerKey)
+		t.Errorf("got issuer %s, want %s", certRes.issuerKey, fallback.IssuerKey())
 	}
 }

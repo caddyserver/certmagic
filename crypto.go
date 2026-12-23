@@ -15,34 +15,41 @@
 package certmagic
 
 import (
-	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"io/fs"
-	"sort"
+	"net"
+	"net/url"
+	"slices"
 	"strings"
 
-	"github.com/klauspost/cpuid/v2"
-	"github.com/mholt/acmez/v3/acme"
 	"github.com/zeebo/blake3"
-	"go.uber.org/zap"
 	"golang.org/x/net/idna"
 )
 
-// PEMEncodePrivateKey marshals a private key into a PEM-encoded block.
-// The private key must be one of *ecdsa.PrivateKey, *rsa.PrivateKey, or
-// *ed25519.PrivateKey.
+// KeyGenerator can generate a private key.
+type KeyGenerator interface {
+	// GenerateKey generates a private key. The returned
+	// PrivateKey must be able to expose its associated
+	// public key (typically implementing crypto.Signer).
+	GenerateKey() (crypto.PrivateKey, error)
+}
+
+// PEMEncodePrivateKey marshals a private key into a PEM-encoded PKCS#8 block.
+// The private key must be one of *ecdsa.PrivateKey, *rsa.PrivateKey,
+// ed25519.PrivateKey, or *mldsa.PrivateKey.
 func PEMEncodePrivateKey(key crypto.PrivateKey) ([]byte, error) {
 	keyBytes, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
@@ -52,15 +59,10 @@ func PEMEncodePrivateKey(key crypto.PrivateKey) ([]byte, error) {
 	return pem.EncodeToMemory(&pemKey), nil
 }
 
-// PEMDecodePrivateKey loads a PEM-encoded ECC/RSA private key from an array of bytes.
-// Borrowed from Go standard library, to handle various private key and PEM block types.
+// PEMDecodePrivateKey loads a PEM-encoded ECC, RSA, Ed25519, or ML-DSA
+// private key from keyPEMBytes.
 func PEMDecodePrivateKey(keyPEMBytes []byte) (crypto.Signer, error) {
-	// Modified from original:
-	// https://github.com/golang/go/blob/693748e9fa385f1e2c3b91ca9acbb6c0ad2d133d/src/crypto/tls/tls.go#L291-L308
-	// https://github.com/golang/go/blob/693748e9fa385f1e2c3b91ca9acbb6c0ad2d133d/src/crypto/tls/tls.go#L238
-
 	keyBlockDER, _ := pem.Decode(keyPEMBytes)
-
 	if keyBlockDER == nil {
 		return nil, fmt.Errorf("failed to decode PEM block containing private key")
 	}
@@ -75,13 +77,9 @@ func PEMDecodePrivateKey(keyPEMBytes []byte) (crypto.Signer, error) {
 
 	if key, err := x509.ParsePKCS8PrivateKey(keyBlockDER.Bytes); err == nil {
 		switch key := key.(type) {
-		case *rsa.PrivateKey, *ecdsa.PrivateKey, ed25519.PrivateKey:
+		case *rsa.PrivateKey, *ecdsa.PrivateKey, ed25519.PrivateKey, *mldsa.PrivateKey:
 			return key.(crypto.Signer), nil
 		default:
-			if signer := maybePQCDecode(key); signer != nil {
-				return signer, nil
-			}
-
 			return nil, fmt.Errorf("found unknown private key type in PKCS#8 wrapping: %T", key)
 		}
 	}
@@ -117,8 +115,7 @@ func parseCertsFromPEMBundle(bundle []byte) ([]*x509.Certificate, error) {
 	return certificates, nil
 }
 
-// fastHash hashes input using a hashing algorithm that
-// is fast, and returns the hash as a hex-encoded string.
+// fastHash hashes input using FNV-1a 32-bit and returns a hex-encoded string.
 // Do not use this for cryptographic purposes.
 func fastHash(input []byte) string {
 	h := fnv.New32a()
@@ -126,174 +123,8 @@ func fastHash(input []byte) string {
 	return fmt.Sprintf("%x", h.Sum32())
 }
 
-// saveCertResource saves the certificate resource to disk. This
-// includes the certificate file itself, the private key, and the
-// metadata file.
-func (cfg *Config) saveCertResource(ctx context.Context, issuer Issuer, cert CertificateResource) error {
-	metaBytes, err := json.MarshalIndent(cert, "", "\t")
-	if err != nil {
-		return fmt.Errorf("encoding certificate metadata: %v", err)
-	}
-
-	issuerKey := issuer.IssuerKey()
-	certKey := cert.NamesKey()
-
-	all := []keyValue{
-		{
-			key:   StorageKeys.SitePrivateKey(issuerKey, certKey),
-			value: cert.PrivateKeyPEM,
-		},
-		{
-			key:   StorageKeys.SiteCert(issuerKey, certKey),
-			value: cert.CertificatePEM,
-		},
-		{
-			key:   StorageKeys.SiteMeta(issuerKey, certKey),
-			value: metaBytes,
-		},
-	}
-
-	// Keep the cleaner from deleting a newly created folder before the
-	// first asset is written.
-	folder := StorageKeys.CertsSitePrefix(issuerKey, certKey)
-	return withStorageFolderLock(ctx, cfg.Storage, cfg.Logger, folder, func() error {
-		return storeTx(ctx, cfg.groundTruthStorage(), all)
-	})
-}
-
-// loadCertResourceAnyIssuer loads and returns the certificate resource from any
-// of the configured issuers. If multiple are found (e.g. if there are 3 issuers
-// configured, and all 3 have a resource matching certNamesKey), then the newest
-// (latest NotBefore date) resource will be chosen. If LoadFirstUsableCert is
-// set, the issuers after the first one holding a resource that does not need
-// renewal are not read. Callers pass the storage to load from: see
-// cachedStorage and groundTruthStorage.
-func (cfg *Config) loadCertResourceAnyIssuer(ctx context.Context, certNamesKey string, storage Storage) (CertificateResource, error) {
-	// we can save some extra decoding steps if there's only one issuer, since
-	// we don't need to compare potentially multiple available resources to
-	// select the best one, when there's only one choice anyway
-	if len(cfg.Issuers) == 1 {
-		return cfg.loadCertResource(ctx, cfg.Issuers[0], certNamesKey, storage)
-	}
-
-	type decodedCertResource struct {
-		CertificateResource
-		issuer  Issuer
-		decoded *x509.Certificate
-	}
-	var certResources []decodedCertResource
-	var lastErr error
-
-	// load and decode all certificate resources found with the
-	// configured issuers so we can sort by newest
-	for _, issuer := range cfg.Issuers {
-		certRes, err := cfg.loadCertResource(ctx, issuer, certNamesKey, storage)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				// not a problem, but we need to remember the error
-				// in case we end up not finding any cert resources
-				// since we'll need an error to return in that case
-				lastErr = err
-				continue
-			}
-			return CertificateResource{}, err
-		}
-		certs, err := parseCertsFromPEMBundle(certRes.CertificatePEM)
-		if err != nil {
-			return CertificateResource{}, err
-		}
-		certResources = append(certResources, decodedCertResource{
-			CertificateResource: certRes,
-			issuer:              issuer,
-			decoded:             certs[0],
-		})
-
-		// this issuer is preferred over the ones after it, so if its
-		// certificate is one we would serve as-is, reading theirs can only
-		// cost round-trips to find certificates we would not use
-		if cfg.LoadFirstUsableCert {
-			var ari acme.RenewalInfo
-			if !cfg.DisableARI {
-				if ariPtr, err := certRes.getARI(); err == nil && ariPtr != nil {
-					ari = *ariPtr
-				}
-			}
-			if !cfg.certNeedsRenewal(certs[0], ari, false) {
-				break
-			}
-		}
-	}
-	if len(certResources) == 0 {
-		if lastErr == nil {
-			lastErr = fmt.Errorf("no certificate resources found") // just in case; e.g. no Issuers configured
-		}
-		return CertificateResource{}, lastErr
-	}
-
-	// sort by date so the most recently issued comes first
-	sort.Slice(certResources, func(i, j int) bool {
-		return certResources[j].decoded.NotBefore.Before(certResources[i].decoded.NotBefore)
-	})
-
-	cfg.Logger.Debug("loading managed certificate",
-		zap.String("domain", certNamesKey),
-		zap.Time("expiration", expiresAt(certResources[0].decoded)),
-		zap.String("issuer_key", certResources[0].issuer.IssuerKey()),
-		zap.Any("storage", cfg.Storage),
-	)
-
-	return certResources[0].CertificateResource, nil
-}
-
-// loadCertResource loads a certificate resource from the given issuer's storage
-// location, using the given storage: see cachedStorage and groundTruthStorage.
-// A resource from the local cache that is due for renewal is read from Storage
-// instead, in case another instance already renewed it.
-func (cfg *Config) loadCertResource(ctx context.Context, issuer Issuer, certNamesKey string, storage Storage) (CertificateResource, error) {
-	certRes := CertificateResource{issuerKey: issuer.IssuerKey()}
-
-	// don't use the Lookup profile because we might be loading a wildcard cert which is rejected by the Lookup profile
-	normalizedName, err := idna.ToASCII(certNamesKey)
-	if err != nil {
-		return CertificateResource{}, fmt.Errorf("converting '%s' to ASCII: %v", certNamesKey, err)
-	}
-
-	keyBytes, err := storage.Load(ctx, StorageKeys.SitePrivateKey(certRes.issuerKey, normalizedName))
-	if err != nil {
-		return CertificateResource{}, err
-	}
-	certRes.PrivateKeyPEM = keyBytes
-	certBytes, err := storage.Load(ctx, StorageKeys.SiteCert(certRes.issuerKey, normalizedName))
-	if err != nil {
-		return CertificateResource{}, err
-	}
-	certRes.CertificatePEM = certBytes
-	metaBytes, err := storage.Load(ctx, StorageKeys.SiteMeta(certRes.issuerKey, normalizedName))
-	if err != nil {
-		return CertificateResource{}, err
-	}
-	err = json.Unmarshal(metaBytes, &certRes)
-	if err != nil {
-		return CertificateResource{}, fmt.Errorf("decoding certificate metadata: %v", err)
-	}
-
-	// the local cache only learns of renewals this instance does, so a cached
-	// certificate due for renewal is the one a peer most likely replaced; the
-	// Storage read refreshes the local copy, so this is paid once per renewal
-	if ls, ok := storage.(localCacheStorage); ok && ls.readLocal {
-		if _, _, stale := cfg.managedCertNeedsRenewal(certRes, false); stale {
-			if current, err := cfg.loadCertResource(ctx, issuer, certNamesKey, cfg.groundTruthStorage()); err == nil {
-				return current, nil
-			}
-		}
-	}
-
-	return certRes, nil
-}
-
-// hashCertificateChain computes the unique hash of certChain,
-// which is the chain of DER-encoded bytes. It returns the
-// hex encoding of the hash.
+// hashCertificateChain computes the BLAKE3 hash of certChain (a slice of DER-encoded
+// certificates) and returns its hex encoding.
 func hashCertificateChain(certChain [][]byte) string {
 	h := blake3.New()
 	for _, certInChain := range certChain {
@@ -302,10 +133,9 @@ func hashCertificateChain(certChain [][]byte) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
+// namesFromCSR extracts all requested identifiers from csr.
 func namesFromCSR(csr *x509.CertificateRequest) []string {
 	var nameSet []string
-	// TODO: CommonName should not be used (it has been deprecated for 25+ years,
-	// but ZeroSSL CA still requires it to be filled out and not overlap SANs...)
 	if csr.Subject.CommonName != "" {
 		nameSet = append(nameSet, csr.Subject.CommonName)
 	}
@@ -320,41 +150,117 @@ func namesFromCSR(csr *x509.CertificateRequest) []string {
 	return nameSet
 }
 
-// preferredDefaultCipherSuites returns an appropriate
-// cipher suite to use depending on hardware support
-// for AES-NI.
-//
-// See https://github.com/mholt/caddy/issues/1674
-func preferredDefaultCipherSuites() []uint16 {
-	if cpuid.CPU.Supports(cpuid.AESNI) {
-		return defaultCiphersPreferAES
+// BuildCSRTemplate constructs a standard x509.CertificateRequest template
+// populated with SANs for identifiers (converting DNS identifiers to ASCII
+// punycode). Issuers with custom CSR requirements (such as setting CommonName
+// or custom extensions) can start from this template and call [SignCSR].
+func BuildCSRTemplate(identifiers []string) (*x509.CertificateRequest, error) {
+	csrTemplate := new(x509.CertificateRequest)
+	for _, name := range identifiers {
+		normalized, err := idna.ToASCII(name)
+		if err != nil {
+			return nil, fmt.Errorf("converting identifier %q to ASCII: %w", name, err)
+		}
+		if ip := net.ParseIP(normalized); ip != nil {
+			csrTemplate.IPAddresses = append(csrTemplate.IPAddresses, ip)
+		} else if strings.Contains(normalized, "@") {
+			csrTemplate.EmailAddresses = append(csrTemplate.EmailAddresses, normalized)
+		} else if u, err := url.Parse(normalized); err == nil && strings.Contains(normalized, "/") {
+			csrTemplate.URIs = append(csrTemplate.URIs, u)
+		} else {
+			csrTemplate.DNSNames = append(csrTemplate.DNSNames, normalized)
+		}
 	}
-	return defaultCiphersPreferChaCha
+	return csrTemplate, nil
 }
 
-var (
-	defaultCiphersPreferAES = []uint16{
-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
-		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+// SignCSR signs csrTemplate with privateKey and returns the parsed CSR.
+func SignCSR(csrTemplate *x509.CertificateRequest, privateKey crypto.PrivateKey) (*x509.CertificateRequest, error) {
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, csrTemplate, privateKey)
+	if err != nil {
+		return nil, err
 	}
-	defaultCiphersPreferChaCha = []uint16{
-		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
-		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+	return x509.ParseCertificateRequest(csrDER)
+}
+
+// GenerateCSR builds and signs a standard SAN CSR for identifiers.
+func GenerateCSR(privateKey crypto.PrivateKey, identifiers []string) (*x509.CertificateRequest, error) {
+	tmpl, err := BuildCSRTemplate(identifiers)
+	if err != nil {
+		return nil, err
 	}
-)
+	return SignCSR(tmpl, privateKey)
+}
+
+// ValidateIssuedCertificate checks that issued contains a valid certificate
+// matching keyPEM and covering every requested SAN in csr. Any included
+// alternate chains are also verified to match keyPEM and be structurally valid.
+func ValidateIssuedCertificate(issued *IssuedCertificate, keyPEM []byte, csr *x509.CertificateRequest) error {
+	if issued == nil {
+		return errors.New("issuer returned no certificate")
+	}
+	if err := validateCertificateChainPEM(issued.Chain.ChainPEM, keyPEM, csr); err != nil {
+		return err
+	}
+	for i, alt := range issued.Alternates {
+		if err := validateCertificateChainPEM(alt.ChainPEM, keyPEM, csr); err != nil {
+			return fmt.Errorf("alternate chain %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func validateCertificateChainPEM(chainPEM, keyPEM []byte, csr *x509.CertificateRequest) error {
+	pair, err := tls.X509KeyPair(chainPEM, keyPEM)
+	if err != nil {
+		return fmt.Errorf("invalid issued certificate or key pair: %v", err)
+	}
+	leaf := pair.Leaf
+	if leaf == nil { // when using GODEBUG=x509keypairleaf=0
+		leaf, err = x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return fmt.Errorf("parsing issued certificate: %v", err)
+		}
+	}
+	// X509KeyPair only checks the leaf. Ensure the rest of the chain is valid
+	// ASN.1 Certificate structures without rejecting private CAs Go won't parse
+	// (e.g., negative serial numbers).
+	for i, der := range pair.Certificate[1:] {
+		var cert struct{ TBS, SignatureAlgorithm, Signature asn1.RawValue }
+		if rest, err := asn1.Unmarshal(der, &cert); err != nil || len(rest) > 0 {
+			return fmt.Errorf("malformed issued certificate at chain index %d: %v", i+1, err)
+		}
+	}
+	if csr == nil {
+		return nil
+	}
+	for _, name := range csr.DNSNames {
+		if err := leaf.VerifyHostname(name); err != nil {
+			return fmt.Errorf("issued certificate does not cover requested DNS name: %v", err)
+		}
+	}
+	for _, ip := range csr.IPAddresses {
+		if err := leaf.VerifyHostname(ip.String()); err != nil {
+			return fmt.Errorf("issued certificate does not cover requested IP: %v", err)
+		}
+	}
+	for _, email := range csr.EmailAddresses {
+		if !slices.ContainsFunc(leaf.EmailAddresses, func(e string) bool { return strings.EqualFold(e, email) }) {
+			return fmt.Errorf("issued certificate does not cover email %q", email)
+		}
+	}
+	for _, uri := range csr.URIs {
+		if !slices.ContainsFunc(leaf.URIs, func(u *url.URL) bool { return u.String() == uri.String() }) {
+			return fmt.Errorf("issued certificate does not cover URI %q", uri)
+		}
+	}
+	return nil
+}
 
 // StandardKeyGenerator is the standard, in-memory key source
 // that uses crypto/rand.
 type StandardKeyGenerator struct {
-	// The type of keys to generate.
+	// The type of keys to generate. Empty defaults to P384.
 	KeyType KeyType
 }
 
@@ -368,6 +274,8 @@ func (kg StandardKeyGenerator) GenerateKey() (crypto.PrivateKey, error) {
 		return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	case "", P384:
 		return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	case P521:
+		return ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	case RSA2048:
 		return rsa.GenerateKey(rand.Reader, 2048)
 	case RSA3072:
@@ -376,29 +284,219 @@ func (kg StandardKeyGenerator) GenerateKey() (crypto.PrivateKey, error) {
 		return rsa.GenerateKey(rand.Reader, 4096)
 	case RSA8192:
 		return rsa.GenerateKey(rand.Reader, 8192)
+	case MLDSA44:
+		return mldsa.GenerateKey(mldsa.MLDSA44())
+	case MLDSA65:
+		return mldsa.GenerateKey(mldsa.MLDSA65())
+	case MLDSA87:
+		return mldsa.GenerateKey(mldsa.MLDSA87())
 	default:
-		key, err := maybePQCKeyGen(kg.KeyType)
-		if key != nil || err != nil {
-			return key, err
-		}
+		return nil, fmt.Errorf("unrecognized or unsupported key type: %s", kg.KeyType)
 	}
-
-	return nil, fmt.Errorf("unrecognized or unsupported key type: %s", kg.KeyType)
 }
 
-// DefaultKeyGenerator is the default key source.
+// keyMatchesSource reports whether priv matches the key type configured on ks.
+// If ks is nil or not a StandardKeyGenerator, it returns true because we cannot
+// inspect what key type a custom generator produces.
+func keyMatchesSource(priv crypto.PrivateKey, ks KeyGenerator) bool {
+	var kt KeyType
+	switch g := ks.(type) {
+	case StandardKeyGenerator:
+		kt = g.KeyType
+	case *StandardKeyGenerator:
+		if g == nil {
+			return true
+		}
+		kt = g.KeyType
+	default:
+		return true
+	}
+	return keyMatchesKeyType(priv, kt)
+}
+
+func keyMatchesKeyType(priv crypto.PrivateKey, kt KeyType) bool {
+	switch kt {
+	case ED25519:
+		_, ok := priv.(ed25519.PrivateKey)
+		return ok
+	case P256:
+		k, ok := priv.(*ecdsa.PrivateKey)
+		return ok && k.Curve == elliptic.P256()
+	case "", P384:
+		k, ok := priv.(*ecdsa.PrivateKey)
+		return ok && k.Curve == elliptic.P384()
+	case P521:
+		k, ok := priv.(*ecdsa.PrivateKey)
+		return ok && k.Curve == elliptic.P521()
+	case RSA2048:
+		k, ok := priv.(*rsa.PrivateKey)
+		return ok && k.N.BitLen() == 2048
+	case RSA3072:
+		k, ok := priv.(*rsa.PrivateKey)
+		return ok && k.N.BitLen() == 3072
+	case RSA4096:
+		k, ok := priv.(*rsa.PrivateKey)
+		return ok && k.N.BitLen() == 4096
+	case RSA8192:
+		k, ok := priv.(*rsa.PrivateKey)
+		return ok && k.N.BitLen() == 8192
+	case MLDSA44:
+		k, ok := priv.(*mldsa.PrivateKey)
+		return ok && k.PublicKey().Parameters() == mldsa.MLDSA44()
+	case MLDSA65:
+		k, ok := priv.(*mldsa.PrivateKey)
+		return ok && k.PublicKey().Parameters() == mldsa.MLDSA65()
+	case MLDSA87:
+		k, ok := priv.(*mldsa.PrivateKey)
+		return ok && k.PublicKey().Parameters() == mldsa.MLDSA87()
+	default:
+		return false
+	}
+}
+
+// keyStrengthScore ranks public key algorithms for default TLS certificate
+// selection (higher is preferred among client-supported, unexpired candidates).
+func keyStrengthScore(pub crypto.PublicKey) int {
+	switch k := pub.(type) {
+	case *mldsa.PublicKey:
+		switch k.Parameters() {
+		case mldsa.MLDSA87():
+			return 330
+		case mldsa.MLDSA65():
+			return 320
+		case mldsa.MLDSA44():
+			return 310
+		default:
+			return 300
+		}
+	case *ecdsa.PublicKey:
+		switch k.Curve {
+		case elliptic.P521():
+			return 230
+		case elliptic.P384():
+			return 220
+		case elliptic.P256():
+			return 120
+		default:
+			return 100
+		}
+	case *rsa.PublicKey:
+		if k.N.BitLen() >= 3072 {
+			return 210
+		}
+		return 110
+	case ed25519.PublicKey:
+		return 130
+	default:
+		return 100
+	}
+}
+
+// idAlgMTCProof is id-alg-mtcProof from draft-ietf-plants-merkle-tree-certs-09.
+var idAlgMTCProof = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 6, 67}
+
+// isMTCLikeCert detects a Merkle Tree Certificate from its X.509 structure
+// (e.g., for unmanaged certificates or before ACME trust-anchor metadata is
+// inspected): per draft-ietf-plants-merkle-tree-certs-09, MTCs use the
+// id-alg-mtcProof signature algorithm OID (1.3.6.1.5.5.7.6.67) and/or carry
+// a RELATIVE-OID attribute in the Issuer DN (ASN.1 tag 13) with an unrecognized
+// signature algorithm.
+func isMTCLikeCert(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	if len(cert.RawSignatureAlgorithm) > 0 {
+		var alg pkix.AlgorithmIdentifier
+		if rest, err := asn1.Unmarshal(cert.RawSignatureAlgorithm, &alg); err == nil && len(rest) == 0 && alg.Algorithm.Equal(idAlgMTCProof) {
+			return true
+		}
+	}
+	if cert.SignatureAlgorithm != x509.UnknownSignatureAlgorithm {
+		return false
+	}
+	for _, atv := range cert.Issuer.Names {
+		if raw, ok := atv.Value.(asn1.RawValue); ok && raw.Class == asn1.ClassUniversal && raw.Tag == 13 {
+			return true
+		}
+	}
+	return false
+}
+
+// DefaultKeyGenerator is the default key source (ECDSA P-384).
 var DefaultKeyGenerator = StandardKeyGenerator{KeyType: P384}
 
 // KeyType enumerates the known/supported key types.
 type KeyType string
 
-// Constants for all key types we support.
+// Constants for all key types supported by StandardKeyGenerator.
 const (
 	ED25519 = KeyType("ed25519")
 	P256    = KeyType("p256")
 	P384    = KeyType("p384")
+	P521    = KeyType("p521")
 	RSA2048 = KeyType("rsa2048")
 	RSA3072 = KeyType("rsa3072")
 	RSA4096 = KeyType("rsa4096")
 	RSA8192 = KeyType("rsa8192")
+
+	// Post-quantum ML-DSA key types (FIPS 204).
+	MLDSA44 = KeyType("mldsa44")
+	MLDSA65 = KeyType("mldsa65")
+	MLDSA87 = KeyType("mldsa87")
 )
+
+var supportedKeyTypes = []KeyType{
+	ED25519,
+	P256,
+	P384,
+	P521,
+	RSA2048,
+	RSA3072,
+	RSA4096,
+	RSA8192,
+	MLDSA44,
+	MLDSA65,
+	MLDSA87,
+}
+
+// SupportedKeyTypes returns a fresh slice of all key types supported by
+// [StandardKeyGenerator].
+func SupportedKeyTypes() []KeyType {
+	out := make([]KeyType, len(supportedKeyTypes))
+	copy(out, supportedKeyTypes)
+	return out
+}
+
+// ParseKeyType parses a key type name (case-insensitive, trimming whitespace
+// and optional hyphens/underscores, e.g. "p384", "P-384", "ml-dsa-44",
+// "mldsa44", "rsa2048") into a canonical [KeyType].
+func ParseKeyType(s string) (KeyType, error) {
+	norm := strings.ToLower(strings.TrimSpace(s))
+	norm = strings.NewReplacer("-", "", "_", "").Replace(norm)
+	switch norm {
+	case "ed25519":
+		return ED25519, nil
+	case "p256", "ecdsap256":
+		return P256, nil
+	case "p384", "ecdsap384":
+		return P384, nil
+	case "p521", "ecdsap521":
+		return P521, nil
+	case "rsa2048":
+		return RSA2048, nil
+	case "rsa3072":
+		return RSA3072, nil
+	case "rsa4096":
+		return RSA4096, nil
+	case "rsa8192":
+		return RSA8192, nil
+	case "mldsa44":
+		return MLDSA44, nil
+	case "mldsa65":
+		return MLDSA65, nil
+	case "mldsa87":
+		return MLDSA87, nil
+	default:
+		return "", fmt.Errorf("unrecognized key type %q", s)
+	}
+}

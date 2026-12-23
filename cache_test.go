@@ -22,39 +22,33 @@ import (
 	"time"
 )
 
-func TestNewCache(t *testing.T) {
-	noop := func(Certificate) (*Config, error) { return new(Config), nil }
-	c := NewCache(CacheOptions{GetConfigForCert: noop})
-	defer c.Stop()
+func TestNewManagerDefaults(t *testing.T) {
+	m, err := New(Options{Storage: &FileStorage{Path: t.TempDir()}})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	defer m.Close(t.Context())
 
-	c.optionsMu.RLock()
-	defer c.optionsMu.RUnlock()
-
-	if c.options.RenewCheckInterval != DefaultRenewCheckInterval {
-		t.Errorf("Expected RenewCheckInterval to be set to default value, but it wasn't: %s", c.options.RenewCheckInterval)
+	if m.renewCheckInterval != DefaultRenewCheckInterval {
+		t.Errorf("renewCheckInterval = %s, want %s", m.renewCheckInterval, DefaultRenewCheckInterval)
 	}
-	if c.options.OCSPCheckInterval != DefaultOCSPCheckInterval {
-		t.Errorf("Expected OCSPCheckInterval to be set to default value, but it wasn't: %s", c.options.OCSPCheckInterval)
+	if m.ocspCheckInterval != DefaultOCSPCheckInterval {
+		t.Errorf("ocspCheckInterval = %s, want %s", m.ocspCheckInterval, DefaultOCSPCheckInterval)
 	}
-	if c.options.GetConfigForCert == nil {
-		t.Error("Expected GetConfigForCert to be set, but it was nil")
+	if m.cache == nil {
+		t.Error("expected cache to be initialized")
 	}
-	if c.cache == nil {
-		t.Error("Expected cache to be set, but it was nil")
-	}
-	if c.stopChan == nil {
-		t.Error("Expected stopChan to be set, but it was nil")
+	if m.challenges == nil {
+		t.Error("expected challenges registry to be initialized")
 	}
 }
 
 func TestEarliestManagedExpiration(t *testing.T) {
-	noop := func(Certificate) (*Config, error) { return new(Config), nil }
-	c := NewCache(CacheOptions{GetConfigForCert: noop})
-	defer c.Stop()
+	m := newTestManager(t, Options{})
 
 	check := func(want time.Time, wantOK bool) {
 		t.Helper()
-		got, ok := c.EarliestManagedExpiration()
+		got, ok := m.EarliestManagedExpiration()
 		if ok != wantOK || !got.Equal(want) {
 			t.Fatalf("EarliestManagedExpiration() = (%v, %v), want (%v, %v)", got, ok, want, wantOK)
 		}
@@ -70,66 +64,64 @@ func TestEarliestManagedExpiration(t *testing.T) {
 			managed:     managed,
 		}
 	}
-	c.cacheCertificate(cert("unmanaged", false, now.Add(-48*time.Hour)))
-	c.cacheCertificate(Certificate{hash: "no-leaf", managed: true})
+	m.cacheCertificate(cert("unmanaged", false, now.Add(-48*time.Hour)))
+	m.cacheCertificate(Certificate{hash: "no-leaf", managed: true})
 	check(time.Time{}, false)
 
 	later := cert("later", true, now.Add(72*time.Hour))
 	sooner := cert("sooner", true, now.Add(24*time.Hour))
-	c.cacheCertificate(later)
-	c.cacheCertificate(sooner)
+	m.cacheCertificate(later)
+	m.cacheCertificate(sooner)
 	check(expiresAt(sooner.Leaf), true)
 
 	expired := cert("expired", true, now.Add(-time.Hour))
-	c.cacheCertificate(expired)
+	m.cacheCertificate(expired)
 	check(expiresAt(expired.Leaf), true)
 
 	renewed := cert("renewed", true, now.Add(90*24*time.Hour))
 	renewed.Names = expired.Names
-	c.replaceCertificate(expired, renewed)
+	m.replaceCertificate(expired, renewed)
 	check(expiresAt(sooner.Leaf), true)
 
-	c.RemoveManaged([]SubjectIssuer{{Subject: sooner.Names[0]}})
+	m.RemoveManaged([]SubjectIssuer{{Subject: sooner.Names[0]}})
 	check(expiresAt(later.Leaf), true)
-	c.Remove([]string{later.hash, renewed.hash})
+	m.Remove([]string{later.hash, renewed.hash})
 	check(time.Time{}, false)
 }
 
 func TestEarliestManagedExpirationInvalidation(t *testing.T) {
-	c := NewCache(CacheOptions{GetConfigForCert: func(Certificate) (*Config, error) { return new(Config), nil }})
-	defer c.Stop()
+	m := newTestManager(t, Options{})
 
 	first := Certificate{hash: "first", managed: true, Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: time.Now()}}}
 	tied := first
 	tied.hash = "tied"
 	later := Certificate{hash: "later", managed: true, Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: first.Leaf.NotAfter.Add(time.Hour)}}}
-	c.cacheCertificate(first)
-	c.cacheCertificate(tied)
-	c.cacheCertificate(later)
-	c.Remove([]string{later.hash})
-	if c.expiryDirty {
+	m.cacheCertificate(first)
+	m.cacheCertificate(tied)
+	m.cacheCertificate(later)
+	m.Remove([]string{later.hash})
+	if m.expiryDirty {
 		t.Fatal("removing a later certificate invalidated the minimum")
 	}
-	c.Remove([]string{first.hash})
-	c.cacheCertificate(later)
-	if !c.expiryDirty {
+	m.Remove([]string{first.hash})
+	m.cacheCertificate(later)
+	if !m.expiryDirty {
 		t.Fatal("expected a deferred scan after removing the minimum")
 	}
 	for range 2 {
-		if got, ok := c.EarliestManagedExpiration(); !ok || !got.Equal(expiresAt(tied.Leaf)) || c.expiryDirty {
+		if got, ok := m.EarliestManagedExpiration(); !ok || !got.Equal(expiresAt(tied.Leaf)) || m.expiryDirty {
 			t.Fatalf("expected remaining tied expiration to be cached, got %v, %v", got, ok)
 		}
 	}
 }
 
 func TestEarliestManagedExpirationConcurrentEviction(t *testing.T) {
-	c := NewCache(CacheOptions{Capacity: 1, GetConfigForCert: func(Certificate) (*Config, error) { return new(Config), nil }})
-	defer c.Stop()
+	m := newTestManager(t, Options{Capacity: 1})
 	a := Certificate{hash: "a", managed: true, Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: time.Now()}}}
 	b := Certificate{hash: "b", managed: true, Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: a.Leaf.NotAfter.Add(time.Hour)}}}
-	c.cacheCertificate(a)
-	c.cacheCertificate(b)
-	if got, ok := c.EarliestManagedExpiration(); !ok || !got.Equal(expiresAt(b.Leaf)) {
+	m.cacheCertificate(a)
+	m.cacheCertificate(b)
+	if got, ok := m.EarliestManagedExpiration(); !ok || !got.Equal(expiresAt(b.Leaf)) {
 		t.Fatalf("expected expiration of b after evicting a, got %v, %v", got, ok)
 	}
 
@@ -137,7 +129,7 @@ func TestEarliestManagedExpirationConcurrentEviction(t *testing.T) {
 	for range 2 {
 		wg.Go(func() {
 			for range 500 {
-				got, ok := c.EarliestManagedExpiration()
+				got, ok := m.EarliestManagedExpiration()
 				if !ok || (!got.Equal(expiresAt(a.Leaf)) && !got.Equal(expiresAt(b.Leaf))) {
 					t.Errorf("unexpected expiration during eviction: %v, %v", got, ok)
 					return
@@ -146,8 +138,8 @@ func TestEarliestManagedExpirationConcurrentEviction(t *testing.T) {
 		})
 	}
 	for range 100 {
-		c.cacheCertificate(a)
-		c.cacheCertificate(b)
+		m.cacheCertificate(a)
+		m.cacheCertificate(b)
 	}
 	wg.Wait()
 }
