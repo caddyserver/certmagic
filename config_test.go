@@ -560,3 +560,183 @@ func TestMismatchedKeyInStorage(t *testing.T) {
 		}
 	}
 }
+
+func TestCorruptPEMRecoveryMultipleIssuers(t *testing.T) {
+	const name = "corrupt.example"
+
+	t.Run("reobtains when primary issuer has corrupt PEM and fallback has none", func(t *testing.T) {
+		ctx := t.Context()
+		primary := &fakeIssuer{key: "primary"}
+		fallback := &fakeIssuer{key: "fallback"}
+		cfg, _, _, _ := testLocalCacheConfig(t)
+		cfg.Issuers = []Issuer{primary, fallback}
+		cfg.KeySource = DefaultKeyGenerator
+		cfg.OCSP.DisableStapling = true
+
+		// Seed corrupt certificate PEM under primary issuer.
+		res := testIssuedCertResource(t, primary, name, time.Now())
+		res.CertificatePEM = []byte("truncated pem")
+		if err := cfg.saveCertResource(ctx, primary, res); err != nil {
+			t.Fatal(err)
+		}
+
+		if cfg.storageHasMatchingCertResources(ctx, name) {
+			t.Fatal("storageHasMatchingCertResources should be false for corrupt PEM with multiple issuers")
+		}
+		if err := cfg.ManageSync(ctx, []string{name}); err != nil {
+			t.Fatalf("ManageSync should recover from corrupt PEM: %v", err)
+		}
+		if primary.issueCalls != 1 {
+			t.Fatalf("expected primary issuer to issue 1 replacement cert, got %d", primary.issueCalls)
+		}
+		if certs := cfg.certCache.getAllMatchingCerts(name); len(certs) != 1 {
+			t.Fatalf("got %d cached certs, want 1", len(certs))
+		}
+	})
+
+	t.Run("falls back to healthy second issuer when first issuer has corrupt PEM", func(t *testing.T) {
+		ctx := t.Context()
+		primary := &fakeIssuer{key: "primary"}
+		fallback := &fakeIssuer{key: "fallback"}
+		cfg := newWithCache(new(Cache), Config{
+			Storage: &FileStorage{Path: t.TempDir()},
+			Issuers: []Issuer{primary, fallback},
+			Logger:  defaultTestLogger,
+		})
+
+		corrupt := testIssuedCertResource(t, primary, name, time.Now())
+		corrupt.CertificatePEM = []byte("not valid pem")
+		if err := cfg.saveCertResource(ctx, primary, corrupt); err != nil {
+			t.Fatal(err)
+		}
+		valid := testIssuedCertResource(t, fallback, name, time.Now())
+		if err := cfg.saveCertResource(ctx, fallback, valid); err != nil {
+			t.Fatal(err)
+		}
+
+		loaded, err := cfg.loadCertResourceAnyIssuer(ctx, name, cfg.Storage)
+		if err != nil {
+			t.Fatalf("loadCertResourceAnyIssuer: %v", err)
+		}
+		if loaded.issuerKey != fallback.IssuerKey() {
+			t.Fatalf("loaded issuer %q, want %q", loaded.issuerKey, fallback.IssuerKey())
+		}
+	})
+
+	t.Run("reloads from ground truth storage when local cache has corrupt PEM with multiple issuers", func(t *testing.T) {
+		ctx := t.Context()
+		primary := &fakeIssuer{key: "primary"}
+		fallback := &fakeIssuer{key: "fallback"}
+		cfg, _, _, localCache := testLocalCacheConfig(t)
+		cfg.LocalCache = localCache
+		cfg.Issuers = []Issuer{primary, fallback}
+		cfg.OCSP.DisableStapling = true
+
+		valid := testIssuedCertResource(t, primary, name, time.Now())
+		if err := cfg.saveCertResource(ctx, primary, valid); err != nil {
+			t.Fatal(err)
+		}
+		// Corrupt only the local cache copy.
+		if err := cfg.LocalCache.Store(ctx, StorageKeys.SiteCert(primary.key, name), []byte("corrupt local")); err != nil {
+			t.Fatal(err)
+		}
+
+		cert, err := cfg.CacheManagedCertificate(ctx, name)
+		if err != nil {
+			t.Fatalf("CacheManagedCertificate should recover from storage: %v", err)
+		}
+		if cert.Empty() {
+			t.Fatal("expected non-empty recovered certificate")
+		}
+	})
+}
+
+func TestReusePrivateKeysRotatesOnKeyTypeMismatch(t *testing.T) {
+	const name = "rotate-reuse.example"
+	ctx := t.Context()
+	issuer := &fakeIssuer{key: "local"}
+	storage := &FileStorage{Path: t.TempDir()}
+
+	// Obtain initial certificate with P-256.
+	cfgP256 := newWithCache(new(Cache), Config{
+		Storage:          storage,
+		Issuers:          []Issuer{issuer},
+		KeySource:        StandardKeyGenerator{KeyType: P256},
+		ReusePrivateKeys: true,
+		Logger:           defaultTestLogger,
+	})
+	if err := cfgP256.ObtainCertSync(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+	res1, err := cfgP256.loadCertResource(ctx, issuer, name, storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key1, err := PEMDecodePrivateKey(res1.PrivateKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ec, ok := key1.(*ecdsa.PrivateKey); !ok || ec.Curve != elliptic.P256() {
+		t.Fatalf("initial key = %T, want P-256", key1)
+	}
+
+	// Upgrade KeySource to P-384 while keeping ReusePrivateKeys enabled:
+	// renewal must rotate the mismatched P-256 key to P-384.
+	cfgP384 := newWithCache(new(Cache), Config{
+		Storage:          storage,
+		Issuers:          []Issuer{issuer},
+		KeySource:        StandardKeyGenerator{KeyType: P384},
+		ReusePrivateKeys: true,
+		Logger:           defaultTestLogger,
+	})
+	if err := cfgP384.RenewCertSync(ctx, name, true); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := cfgP384.loadCertResource(ctx, issuer, name, storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key2, err := PEMDecodePrivateKey(res2.PrivateKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ec, ok := key2.(*ecdsa.PrivateKey); !ok || ec.Curve != elliptic.P384() {
+		t.Fatalf("renewed key = %T, want P-384 after KeySource upgrade", key2)
+	}
+
+	// A subsequent renewal with matching P-384 KeySource must reuse key2.
+	if err := cfgP384.RenewCertSync(ctx, name, true); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := cfgP384.loadCertResource(ctx, issuer, name, storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key3, err := PEMDecodePrivateKey(res3.PrivateKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !privateKeysSame(key2, key3) {
+		t.Fatal("expected matching P-384 key to be reused on subsequent renewal")
+	}
+
+	// Obtain with an existing mismatched P-256 private key on disk must not reuse it.
+	const obtainName = "obtain-mismatch.example"
+	if err := storage.Store(ctx, StorageKeys.SitePrivateKey(issuer.key, obtainName), res1.PrivateKeyPEM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgP384.ObtainCertSync(ctx, obtainName); err != nil {
+		t.Fatal(err)
+	}
+	resObtained, err := cfgP384.loadCertResource(ctx, issuer, obtainName, storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyObtained, err := PEMDecodePrivateKey(resObtained.PrivateKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ec, ok := keyObtained.(*ecdsa.PrivateKey); !ok || ec.Curve != elliptic.P384() {
+		t.Fatalf("obtained key = %T, want P-384 (not reused P-256)", keyObtained)
+	}
+}

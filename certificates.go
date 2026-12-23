@@ -67,6 +67,31 @@ type Certificate struct {
 
 	// ACME Renewal Information, if available
 	ari acme.RenewalInfo
+
+	// Parsed certificate chain (leaf at index 0, followed by any parsed
+	// intermediates), populated by fillCertFromLeaf to avoid per-check
+	// reparsing when evaluating Config.RenewAt.
+	chain []*x509.Certificate
+}
+
+// parsedChain returns the parsed certificate chain (leaf first) for cert.
+func (cert Certificate) parsedChain() []*x509.Certificate {
+	if len(cert.chain) > 0 {
+		return cert.chain
+	}
+	if cert.Leaf == nil {
+		return nil
+	}
+	chain := make([]*x509.Certificate, 1, max(1, len(cert.Certificate.Certificate)))
+	chain[0] = cert.Leaf
+	if len(cert.Certificate.Certificate) > 1 {
+		for _, der := range cert.Certificate.Certificate[1:] {
+			if c, err := x509.ParseCertificate(der); err == nil {
+				chain = append(chain, c)
+			}
+		}
+	}
+	return chain
 }
 
 // Empty returns true if the certificate struct is not filled out; at
@@ -81,24 +106,26 @@ func (cert Certificate) Hash() string { return cert.hash }
 // NeedsRenewal reports whether renewal is due according to ARI,
 // the certificate lifetime, or [Config.RenewAt].
 func (cert Certificate) NeedsRenewal(cfg *Config) bool {
-	return cfg.certNeedsRenewal(cert.Leaf, cert.ari, true)
+	return cfg.certNeedsRenewal(cert.parsedChain(), cert.ari, true)
 }
 
 // certNeedsRenewal consults ARI, expiration, and the configured schedule to determine
-// whether the leaf certificate needs to be renewed yet. If true is returned, the certificate
-// should be renewed as soon as possible. The reasoning for a true return value is logged
-// unless emitLogs is false; this can be useful to suppress noisy logs in the case where you
-// first call this to determine if a cert in memory needs renewal, and then right after you
-// call it again to see if the cert in storage still needs renewal -- you probably don't want
-// to log the second time for checking the cert in storage which is mainly for synchronization.
-func (cfg *Config) certNeedsRenewal(leaf *x509.Certificate, ari acme.RenewalInfo, emitLogs bool) bool {
+// whether the certificate chain (leaf at index 0) needs to be renewed yet. If true is
+// returned, the certificate should be renewed as soon as possible. The reasoning for a
+// true return value is logged unless emitLogs is false; this can be useful to suppress
+// noisy logs in the case where you first call this to determine if a cert in memory
+// needs renewal, and then right after you call it again to see if the cert in storage
+// still needs renewal -- you probably don't want to log the second time for checking
+// the cert in storage which is mainly for synchronization.
+func (cfg *Config) certNeedsRenewal(chain []*x509.Certificate, ari acme.RenewalInfo, emitLogs bool) bool {
 	// though this should never happen, safeguard to avoid panics which happened before (since patched; but just in case)
-	if leaf == nil {
+	if len(chain) == 0 || chain[0] == nil {
 		if emitLogs {
 			cfg.Logger.Error("cannot check if nil leaf cert needs renewal")
 		}
 		return false
 	}
+	leaf := chain[0]
 	cfg.certCache.optionsMu.RLock()
 	renewCheckInterval := cfg.certCache.options.RenewCheckInterval
 	cfg.certCache.optionsMu.RUnlock()
@@ -193,7 +220,7 @@ func (cfg *Config) certNeedsRenewal(leaf *x509.Certificate, ari acme.RenewalInfo
 	// Skip certificates issued since then, otherwise a replacement that still
 	// matches the application's criteria would be renewed over and over.
 	if cfg.RenewAt != nil {
-		if at := cfg.RenewAt(leaf); !at.IsZero() && !time.Now().Before(at) && leaf.NotBefore.Before(at) {
+		if at := cfg.RenewAt(chain); !at.IsZero() && !time.Now().Before(at) && leaf.NotBefore.Before(at) {
 			logger.Info("certificate due for early renewal", zap.Time("renew_at", at))
 			return true
 		}
@@ -545,6 +572,14 @@ func fillCertFromLeaf(cert *Certificate, tlsCert tls.Certificate) error {
 		}
 		cert.Certificate.Leaf = leaf
 	}
+	chain := make([]*x509.Certificate, 1, len(tlsCert.Certificate))
+	chain[0] = leaf
+	for _, der := range tlsCert.Certificate[1:] {
+		if c, err := x509.ParseCertificate(der); err == nil {
+			chain = append(chain, c)
+		}
+	}
+	cert.chain = chain
 
 	// An issuer may set a descriptive CommonName unrelated to the SAN
 	// used to store and reload a managed certificate (see #356).

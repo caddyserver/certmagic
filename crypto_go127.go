@@ -7,16 +7,10 @@ import (
 	"crypto/mldsa"
 )
 
-const (
-	MLDSA44 = KeyType("mldsa44")
-	MLDSA65 = KeyType("mldsa65")
-	MLDSA87 = KeyType("mldsa87")
-)
-
 func maybePQCDecode(key crypto.PrivateKey) crypto.Signer {
-	switch key.(type) {
+	switch key := key.(type) {
 	case *mldsa.PrivateKey:
-		return key.(crypto.Signer)
+		return key
 	}
 
 	return nil
@@ -33,4 +27,20 @@ func maybePQCKeyGen(kt KeyType) (crypto.PrivateKey, error) {
 	}
 
 	return nil, nil
+}
+
+func maybePQCKeyMatches(priv crypto.PrivateKey, kt KeyType) bool {
+	key, ok := priv.(*mldsa.PrivateKey)
+	if !ok {
+		return false
+	}
+	switch kt {
+	case MLDSA44:
+		return key.PublicKey().Parameters() == mldsa.MLDSA44()
+	case MLDSA65:
+		return key.PublicKey().Parameters() == mldsa.MLDSA65()
+	case MLDSA87:
+		return key.PublicKey().Parameters() == mldsa.MLDSA87()
+	}
+	return false
 }

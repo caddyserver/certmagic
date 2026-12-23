@@ -20,7 +20,6 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
-	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
@@ -91,16 +90,61 @@ func privateKeysSame(a, b crypto.PrivateKey) bool {
 
 // privateKeyBytes returns the bytes of DER-encoded key.
 func privateKeyBytes(key crypto.PrivateKey) []byte {
-	var keyBytes []byte
-	switch key := key.(type) {
-	case *rsa.PrivateKey:
-		keyBytes = x509.MarshalPKCS1PrivateKey(key)
-	case *ecdsa.PrivateKey:
-		keyBytes, _ = x509.MarshalECPrivateKey(key)
-	case ed25519.PrivateKey:
-		return key
-	}
+	keyBytes, _ := x509.MarshalPKCS8PrivateKey(key)
 	return keyBytes
+}
+
+func TestStandardKeyGeneratorAndMatches(t *testing.T) {
+	types := []KeyType{"", P256, P384, P521, ED25519, RSA2048, RSA3072}
+	keys := make(map[KeyType]crypto.PrivateKey, len(types))
+	for _, kt := range types {
+		priv, err := (StandardKeyGenerator{KeyType: kt}).GenerateKey()
+		if err != nil {
+			t.Fatalf("GenerateKey(%q): %v", kt, err)
+		}
+		keys[kt] = priv
+
+		encoded, err := PEMEncodePrivateKey(priv)
+		if err != nil {
+			t.Fatalf("PEMEncodePrivateKey(%q): %v", kt, err)
+		}
+		decoded, err := PEMDecodePrivateKey(encoded)
+		if err != nil {
+			t.Fatalf("PEMDecodePrivateKey(%q): %v", kt, err)
+		}
+		if !privateKeysSame(priv, decoded) {
+			t.Fatalf("round-tripped key mismatch for %q", kt)
+		}
+		if !keyMatchesSource(priv, StandardKeyGenerator{KeyType: kt}) {
+			t.Errorf("keyMatchesSource(%q, %q) = false, want true", kt, kt)
+		}
+		if !keyMatchesSource(priv, &StandardKeyGenerator{KeyType: kt}) {
+			t.Errorf("keyMatchesSource(%q, *%q) = false, want true", kt, kt)
+		}
+		if !keyMatchesSource(priv, nil) {
+			t.Errorf("keyMatchesSource(%q, nil) = false, want true", kt)
+		}
+	}
+
+	// Default ("") is P-384.
+	if !keyMatchesSource(keys[""], StandardKeyGenerator{KeyType: P384}) {
+		t.Error("default key should match P384")
+	}
+	if !keyMatchesSource(keys[P384], StandardKeyGenerator{KeyType: ""}) {
+		t.Error("P384 key should match default KeyType")
+	}
+	if keyMatchesSource(keys[P256], StandardKeyGenerator{KeyType: P384}) {
+		t.Error("P256 key should not match P384")
+	}
+	if keyMatchesSource(keys[P384], StandardKeyGenerator{KeyType: P521}) {
+		t.Error("P384 key should not match P521")
+	}
+	if keyMatchesSource(keys[RSA2048], StandardKeyGenerator{KeyType: RSA3072}) {
+		t.Error("RSA2048 key should not match RSA3072")
+	}
+	if keyMatchesSource(keys[ED25519], StandardKeyGenerator{KeyType: P384}) {
+		t.Error("ED25519 key should not match P384")
+	}
 }
 
 // testTwoIssuerConfig returns a config with a preferred and a fallback issuer,

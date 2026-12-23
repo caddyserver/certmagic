@@ -17,7 +17,15 @@ package certmagic
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -26,6 +34,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mholt/acmez/v3/acme"
 	"go.uber.org/zap"
 )
 
@@ -171,6 +180,9 @@ func TestNewAccount(t *testing.T) {
 	}
 	if account.PrivateKey == nil {
 		t.Error("Private key is nil")
+	}
+	if ecKey, ok := account.PrivateKey.(*ecdsa.PrivateKey); !ok || ecKey.Curve != elliptic.P384() {
+		t.Errorf("Expected default account key to be ECDSA P-384, got %T", account.PrivateKey)
 	}
 	if account.Contact[0] != "mailto:"+email {
 		t.Errorf("Expected email to be %s, but was %s", email, account.Contact[0])
@@ -581,5 +593,147 @@ func TestGetEmailFromRecentIgnoresPartiallySavedAccount(t *testing.T) {
 				t.Fatalf("completed account: got (%q, %v), want (%q, true)", email, ok, tc.email)
 			}
 		})
+	}
+}
+
+func TestAccountKeySource(t *testing.T) {
+	am := &ACMEIssuer{
+		CA:               dummyCA,
+		AccountKeySource: StandardKeyGenerator{KeyType: P521},
+		Logger:           zap.NewNop(),
+		mu:               new(sync.Mutex),
+	}
+	acct, err := am.newAccount("ops@example.com")
+	if err != nil {
+		t.Fatalf("newAccount: %v", err)
+	}
+	ecKey, ok := acct.PrivateKey.(*ecdsa.PrivateKey)
+	if !ok || ecKey.Curve != elliptic.P521() {
+		t.Fatalf("got account key %T, want ECDSA P-521", acct.PrivateKey)
+	}
+}
+
+func TestRolloverAccountKey(t *testing.T) {
+	var rejectAlg bool
+	var outerAlg, outerKid, innerAlg, innerAccount string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := "http://" + r.Host
+		w.Header().Set("Replay-Nonce", "bm9uY2U")
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/directory":
+			json.NewEncoder(w).Encode(map[string]string{
+				"newNonce":   base + "/nonce",
+				"newAccount": base + "/account",
+				"newOrder":   base + "/order",
+				"keyChange":  base + "/key-change",
+			})
+		case "/nonce":
+		case "/key-change":
+			if rejectAlg {
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]any{
+					"type":       acme.ProblemTypeBadSignatureAlgorithm,
+					"detail":     "unsupported JWS algorithm",
+					"algorithms": []string{"ES384", "RS256"},
+				})
+				return
+			}
+			var outer struct{ Protected, Payload string }
+			if err := json.NewDecoder(r.Body).Decode(&outer); err != nil {
+				t.Error(err)
+				return
+			}
+			rawOuterHead, _ := base64.RawURLEncoding.DecodeString(outer.Protected)
+			var oHead struct{ Alg, Kid string }
+			_ = json.Unmarshal(rawOuterHead, &oHead)
+			outerAlg, outerKid = oHead.Alg, oHead.Kid
+
+			rawInner, _ := base64.RawURLEncoding.DecodeString(outer.Payload)
+			var inner struct{ Protected, Payload string }
+			_ = json.Unmarshal(rawInner, &inner)
+			rawInnerHead, _ := base64.RawURLEncoding.DecodeString(inner.Protected)
+			var iHead struct{ Alg string }
+			_ = json.Unmarshal(rawInnerHead, &iHead)
+			innerAlg = iHead.Alg
+
+			rawInnerPayload, _ := base64.RawURLEncoding.DecodeString(inner.Payload)
+			var req struct{ Account string }
+			_ = json.Unmarshal(rawInnerPayload, &req)
+			innerAccount = req.Account
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := t.Context()
+	storage := &FileStorage{Path: t.TempDir()}
+	cfg := &Config{Storage: storage, Logger: defaultTestLogger}
+	iss := NewACMEIssuer(cfg, ACMEIssuer{
+		CA:    srv.URL + "/directory",
+		Email: "ops@example.com",
+	})
+
+	oldKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := acme.Account{
+		Status:     acme.StatusValid,
+		Contact:    []string{"mailto:ops@example.com"},
+		Location:   srv.URL + "/acct/42",
+		PrivateKey: oldKey,
+	}
+	if err := iss.saveAccount(ctx, iss.CA, orig); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject rollover to identical key.
+	if _, err := iss.RolloverAccountKey(ctx, oldKey); err == nil {
+		t.Fatal("expected error rolling over to identical key")
+	}
+
+	// Preserve existing key and surface acme.Problem.Algorithms on CA error.
+	rejectAlg = true
+	_, err = iss.RolloverAccountKey(ctx, nil)
+	var prob acme.Problem
+	if !errors.As(err, &prob) || prob.Type != acme.ProblemTypeBadSignatureAlgorithm || len(prob.Algorithms) != 2 {
+		t.Fatalf("got err=%v (prob=%+v), want badSignatureAlgorithm with 2 advertised algorithms", err, prob)
+	}
+	stillOld, err := iss.loadAccount(ctx, iss.CA, "ops@example.com")
+	if err != nil || !privateKeysSame(stillOld.PrivateKey, oldKey) {
+		t.Fatalf("failed rollover altered stored key: %v", err)
+	}
+
+	// Successful rollover defaults to ECDSA P-384 and persists the new key.
+	rejectAlg = false
+	updated, err := iss.RolloverAccountKey(ctx, nil)
+	if err != nil {
+		t.Fatalf("RolloverAccountKey: %v", err)
+	}
+	if outerAlg != "ES256" || outerKid != orig.Location || innerAlg != "ES384" || innerAccount != orig.Location {
+		t.Fatalf("unexpected keyChange JWS: outer=(%s,%s) inner=(%s,%s)", outerAlg, outerKid, innerAlg, innerAccount)
+	}
+	newEC, ok := updated.PrivateKey.(*ecdsa.PrivateKey)
+	if !ok || newEC.Curve != elliptic.P384() {
+		t.Fatalf("got new key %T, want ECDSA P-384", updated.PrivateKey)
+	}
+	reloaded, err := iss.loadAccount(ctx, iss.CA, "ops@example.com")
+	if err != nil || !privateKeysSame(reloaded.PrivateKey, updated.PrivateKey) {
+		t.Fatalf("reloaded account does not match new key: %v", err)
+	}
+
+	// Reject externally managed AccountKey or static AccountKeyPEM.
+	iss.AccountKey = newEC
+	if _, err := iss.RolloverAccountKey(ctx, nil); err == nil {
+		t.Fatal("expected error when AccountKey is set")
+	}
+	iss.AccountKey = nil
+	iss.AccountKeyPEM = "pem"
+	if _, err := iss.RolloverAccountKey(ctx, nil); err == nil {
+		t.Fatal("expected error when AccountKeyPEM is set")
 	}
 }

@@ -110,7 +110,7 @@ func TestCertNeedsRenewalARIWindowWithoutSelectedTime(t *testing.T) {
 		ari.SuggestedWindow.Start = tc.windowStart
 		ari.SuggestedWindow.End = tc.windowEnd
 
-		if actual := cfg.certNeedsRenewal(leaf, ari, false); actual != tc.expect {
+		if actual := cfg.certNeedsRenewal([]*x509.Certificate{leaf}, ari, false); actual != tc.expect {
 			t.Errorf("%s: expected needs renewal to be %t, got %t", tc.desc, tc.expect, actual)
 		}
 	}

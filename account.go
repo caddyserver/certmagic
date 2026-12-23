@@ -19,9 +19,6 @@ import (
 	"bytes"
 	"context"
 	"crypto"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -33,6 +30,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mholt/acmez/v3/acme"
 	"go.uber.org/zap"
@@ -105,12 +103,124 @@ func (am *ACMEIssuer) loadAccount(ctx context.Context, ca, email string) (acme.A
 
 // newAccount generates a new private key for a new ACME account, but
 // it does not register or save the account.
-func (*ACMEIssuer) newAccount(email string) (acme.Account, error) {
-	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+func (am *ACMEIssuer) newAccount(email string) (acme.Account, error) {
+	privateKey, err := am.generateAccountKey()
 	if err != nil {
-		return acme.Account{}, fmt.Errorf("generating private key: %v", err)
+		return acme.Account{}, fmt.Errorf("generating private key: %w", err)
 	}
 	return unregisteredAccount(email, privateKey), nil
+}
+
+func (am *ACMEIssuer) generateAccountKey() (crypto.Signer, error) {
+	keySource := am.AccountKeySource
+	if keySource == nil {
+		keySource = StandardKeyGenerator{KeyType: P384}
+	}
+	key, err := keySource.GenerateKey()
+	if err != nil {
+		return nil, err
+	}
+	signer, ok := key.(crypto.Signer)
+	if !ok {
+		return nil, fmt.Errorf("generated account key %T does not implement crypto.Signer", key)
+	}
+	return signer, nil
+}
+
+// RolloverAccountKey rotates the private key of the managed ACME account
+// at the primary CA using the ACME keyChange endpoint (RFC 8555 §7.3.5),
+// and persists the updated account to storage.
+//
+// If newKey is nil, a new key is generated using am.AccountKeySource
+// (defaulting to ECDSA P-384). Supported key types depend on the CA;
+// acmez supports RSA, ECDSA (P-256, P-384, P-521), and (on Go 1.27+)
+// ML-DSA-44, ML-DSA-65, and ML-DSA-87 (RFC 9964).
+//
+// RolloverAccountKey cannot be used with externally managed AccountKey
+// or static AccountKeyPEM; those keys must be rotated by their provider.
+func (am *ACMEIssuer) RolloverAccountKey(ctx context.Context, newKey crypto.Signer) (acme.Account, error) {
+	if am.config == nil || am.config.Storage == nil {
+		return acme.Account{}, fmt.Errorf("missing config or storage (must use NewACMEIssuer)")
+	}
+	if am.AccountKey != nil || am.AccountKeyPEM != "" {
+		return acme.Account{}, fmt.Errorf("cannot roll over externally managed AccountKey or AccountKeyPEM")
+	}
+	logger := am.Logger
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+
+	if am.getEmail() == "" {
+		if err := am.setEmail(ctx, false); err != nil {
+			return acme.Account{}, fmt.Errorf("resolving ACME account email: %w", err)
+		}
+	}
+	email := am.getEmail()
+
+	client, err := am.newBasicACMEClient()
+	if err != nil {
+		return acme.Account{}, err
+	}
+
+	lockKey := "rollover_acme_account_" + StorageKeys.Safe(am.issuerKey(client.Directory))
+	if email != "" {
+		lockKey += "_" + StorageKeys.Safe(email)
+	}
+	if err := acquireLock(ctx, am.config.Storage, lockKey); err != nil {
+		return acme.Account{}, fmt.Errorf("locking account key rollover: %w", err)
+	}
+	defer func() {
+		if err := releaseLock(ctx, am.config.Storage, lockKey); err != nil {
+			logger.Error("failed to unlock account key rollover lock", zap.Error(err))
+		}
+	}()
+
+	acct, err := am.loadAccount(ctx, client.Directory, email)
+	if err != nil {
+		return acme.Account{}, fmt.Errorf("loading ACME account: %w", err)
+	}
+	if acct.Status == "" || acct.Location == "" {
+		return acme.Account{}, fmt.Errorf("ACME account is not registered")
+	}
+
+	if newKey == nil {
+		newKey, err = am.generateAccountKey()
+		if err != nil {
+			return acme.Account{}, fmt.Errorf("generating replacement account key: %w", err)
+		}
+	}
+
+	if pub, ok := newKey.Public().(interface{ Equal(crypto.PublicKey) bool }); ok && acct.PrivateKey != nil && pub.Equal(acct.PrivateKey.Public()) {
+		return acme.Account{}, fmt.Errorf("replacement account key is identical to the current key")
+	}
+
+	// Ensure the replacement key can be PEM-encoded before rolling it on the CA.
+	if _, err := PEMEncodePrivateKey(newKey); err != nil {
+		return acme.Account{}, fmt.Errorf("encoding replacement account key: %w", err)
+	}
+
+	updated, err := client.AccountKeyRollover(ctx, acct, newKey)
+	if err != nil {
+		return acme.Account{}, err
+	}
+
+	// The CA has already switched to the new key; do not let caller
+	// cancellation prevent persisting it to storage.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := am.saveAccount(saveCtx, client.Directory, updated); err != nil {
+		logger.Error("ACME account key was rolled over on the CA, but saving the new key to storage failed",
+			zap.String("ca", client.Directory),
+			zap.String("account", updated.Location),
+			zap.Error(err))
+		return updated, fmt.Errorf("saving rolled-over ACME account (CA already updated): %w", err)
+	}
+
+	logger.Info("rolled over ACME account key",
+		zap.String("ca", client.Directory),
+		zap.String("account", updated.Location))
+
+	return updated, nil
 }
 
 func unregisteredAccount(email string, key crypto.Signer) acme.Account {

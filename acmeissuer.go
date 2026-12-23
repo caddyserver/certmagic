@@ -67,11 +67,20 @@ type ACMEIssuer struct {
 	AccountKeyPEM string
 
 	// AccountKey signs ACME requests using an externally managed key.
-	// The signer must have a stable RSA or ECDSA public key and support
+	// The signer must have a stable RSA, ECDSA (P-256, P-384, or P-521),
+	// or (on Go 1.27+) ML-DSA (44, 65, or 87) public key and support
 	// concurrent use. The same signer is used with TestCA, if configured.
 	// CertMagic looks up or registers the account and stores only its
 	// metadata. Mutually exclusive with AccountKeyPEM.
 	AccountKey crypto.Signer `json:"-"`
+
+	// AccountKeySource generates private keys for newly created ACME
+	// accounts (and for RolloverAccountKey when no explicit key is given).
+	// The generated key must implement crypto.Signer and be supported by
+	// the ACME CA (RSA, ECDSA P-256/P-384/P-521, or on Go 1.27+
+	// ML-DSA-44/65/87). If nil, defaults to ECDSA P-384. Ignored when
+	// AccountKey or AccountKeyPEM is set.
+	AccountKeySource KeyGenerator `json:"-"`
 
 	// Set to true if agreed to the CA's
 	// subscriber agreement
@@ -102,6 +111,14 @@ type ACMEIssuer struct {
 
 	// Disable all TLS-ALPN challenges
 	DisableTLSALPNChallenge bool
+
+	// TLSALPNKeySource optionally generates private keys for self-signed
+	// tls-alpn-01 challenge certificates (using acmez.TLSALPN01ChallengeCertWithSigner).
+	// The generated key must implement crypto.Signer and be supported by
+	// both crypto/tls and the CA's validator (for example, ML-DSA under
+	// GODEBUG=tlsauth=pq on Go 1.27+). If nil, acmez generates a fresh
+	// ECDSA P-384 key for each challenge.
+	TLSALPNKeySource KeyGenerator `json:"-"`
 
 	// Disable distributed solving; avoids writing
 	// challenge info to storage backend and will
@@ -215,11 +232,17 @@ func NewACMEIssuer(cfg *Config, template ACMEIssuer) *ACMEIssuer {
 		template.AccountKey = DefaultACME.AccountKey
 		template.AccountKeyPEM = DefaultACME.AccountKeyPEM
 	}
+	if template.AccountKeySource == nil {
+		template.AccountKeySource = DefaultACME.AccountKeySource
+	}
 	if !template.Agreed {
 		template.Agreed = DefaultACME.Agreed
 	}
 	if template.ExternalAccount == nil {
 		template.ExternalAccount = DefaultACME.ExternalAccount
+	}
+	if template.Profile == "" {
+		template.Profile = DefaultACME.Profile
 	}
 	if template.NotBefore == 0 {
 		template.NotBefore = DefaultACME.NotBefore
@@ -232,6 +255,12 @@ func NewACMEIssuer(cfg *Config, template ACMEIssuer) *ACMEIssuer {
 	}
 	if !template.DisableTLSALPNChallenge {
 		template.DisableTLSALPNChallenge = DefaultACME.DisableTLSALPNChallenge
+	}
+	if template.TLSALPNKeySource == nil {
+		template.TLSALPNKeySource = DefaultACME.TLSALPNKeySource
+	}
+	if !template.DisableDistributedSolvers {
+		template.DisableDistributedSolvers = DefaultACME.DisableDistributedSolvers
 	}
 	if template.ListenHost == "" {
 		template.ListenHost = DefaultACME.ListenHost
@@ -256,6 +285,12 @@ func NewACMEIssuer(cfg *Config, template ACMEIssuer) *ACMEIssuer {
 	}
 	if template.NewAccountFunc == nil {
 		template.NewAccountFunc = DefaultACME.NewAccountFunc
+	}
+	if template.PreferredChains.Smallest == nil &&
+		len(template.PreferredChains.RootCommonName) == 0 &&
+		len(template.PreferredChains.AnyCommonName) == 0 &&
+		template.PreferredChains.Prefer == nil {
+		template.PreferredChains = DefaultACME.PreferredChains
 	}
 	if template.Logger == nil {
 		template.Logger = DefaultACME.Logger
@@ -559,8 +594,12 @@ func (am *ACMEIssuer) doIssue(ctx context.Context, csr *x509.CertificateRequest,
 // chain preferred by the client. If there's only one chain, that is returned without any
 // processing. If there are no matches, the first chain is returned.
 func (am *ACMEIssuer) selectPreferredChain(certChains []acme.Certificate) acme.Certificate {
+	hasFilter := am.PreferredChains.Prefer != nil ||
+		len(am.PreferredChains.AnyCommonName) > 0 ||
+		len(am.PreferredChains.RootCommonName) > 0
+
 	if len(certChains) == 1 {
-		if len(am.PreferredChains.AnyCommonName) > 0 || len(am.PreferredChains.RootCommonName) > 0 {
+		if hasFilter {
 			am.Logger.Debug("there is only one chain offered; selecting it regardless of preferences",
 				zap.String("chain_url", certChains[0].URL))
 		}
@@ -579,7 +618,7 @@ func (am *ACMEIssuer) selectPreferredChain(certChains []acme.Certificate) acme.C
 		}
 	}
 
-	if len(am.PreferredChains.AnyCommonName) > 0 || len(am.PreferredChains.RootCommonName) > 0 {
+	if hasFilter {
 		// in order to inspect, we need to decode their PEM contents
 		decodedChains := make([][]*x509.Certificate, len(certChains))
 		for i, chain := range certChains {
@@ -591,6 +630,19 @@ func (am *ACMEIssuer) selectPreferredChain(certChains []acme.Certificate) acme.C
 				continue
 			}
 			decodedChains[i] = certs
+		}
+
+		if am.PreferredChains.Prefer != nil {
+			for i, chain := range decodedChains {
+				if len(chain) == 0 {
+					continue
+				}
+				if am.PreferredChains.Prefer(chain) {
+					am.Logger.Debug("found preferred certificate chain by custom predicate",
+						zap.Int("chain", i))
+					return certChains[i]
+				}
+			}
 		}
 
 		if len(am.PreferredChains.AnyCommonName) > 0 {
@@ -611,6 +663,9 @@ func (am *ACMEIssuer) selectPreferredChain(certChains []acme.Certificate) acme.C
 		if len(am.PreferredChains.RootCommonName) > 0 {
 			for _, prefRootCN := range am.PreferredChains.RootCommonName {
 				for i, chain := range decodedChains {
+					if len(chain) == 0 {
+						continue
+					}
 					if chain[len(chain)-1].Issuer.CommonName == prefRootCN {
 						am.Logger.Debug("found preferred certificate chain by root common name",
 							zap.String("preference", prefRootCN),
@@ -656,6 +711,12 @@ type ChainPreference struct {
 	// Select first chain that has any issuer with one
 	// of these common names.
 	AnyCommonName []string
+
+	// Prefer, if non-nil, selects the first chain for which it returns true
+	// (after applying Smallest sorting, if configured). The slice contains
+	// the leaf certificate at index 0 followed by its issuer chain.
+	// Evaluated before AnyCommonName and RootCommonName.
+	Prefer func(chain []*x509.Certificate) bool `json:"-"`
 }
 
 // DefaultACME specifies default settings to use for ACMEIssuers.

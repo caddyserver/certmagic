@@ -56,20 +56,25 @@ type Config struct {
 	// Ratio is remaining:total lifetime.
 	RenewalWindowRatio float64
 
-	// RenewAt optionally schedules early renewal for a leaf certificate.
-	// Return a stable absolute time, or the zero time for normal renewal.
-	// It only applies to certificates that became valid before that time,
-	// so a replacement doesn't have to be renewed again right away.
-	// Renewal is due on the first check at or after that time, or sooner
-	// if ARI or expiration requires it. On-demand checks run on handshakes.
+	// RenewAt optionally schedules early renewal for a certificate.
+	// It receives the parsed certificate chain with the leaf at index 0
+	// followed by any parsed intermediates, allowing policies based on
+	// either leaf or issuer key algorithms (e.g., migrating off P-256
+	// leaves or intermediates). Return a stable absolute time, or the zero
+	// time for normal renewal. It only applies to certificates that became
+	// valid before that time, so a replacement doesn't have to be renewed
+	// again right away. Renewal is due on the first check at or after that
+	// time, or sooner if ARI or expiration requires it. On-demand checks
+	// run on handshakes.
 	//
 	// The callback must be fast, safe for concurrent use, and must not
-	// panic, modify the certificate or call back into the cache. It may run under
-	// a cache lock and again on the certificate read from storage. Ensure
-	// replacements no longer qualify, since CAs may backdate certificates.
-	// If nil, Default.RenewAt is used, so make sure that one also suits
-	// configs that have their own KeySource or ReusePrivateKeys.
-	RenewAt func(leaf *x509.Certificate) time.Time
+	// panic, modify the slice or certificates, or call back into the cache.
+	// It may run under a cache lock and again on the certificate read from
+	// storage. Ensure replacements no longer qualify, since CAs may
+	// backdate certificates. If nil, Default.RenewAt is used, so make sure
+	// that one also suits configs that have their own KeySource or
+	// ReusePrivateKeys.
+	RenewAt func(chain []*x509.Certificate) time.Time
 
 	// An optional event callback clients can set
 	// to subscribe to certain things happening
@@ -157,8 +162,9 @@ type Config struct {
 	IssuerPolicy IssuerPolicy
 
 	// If true, private keys already existing in storage
-	// will be reused. Otherwise, a new key will be
-	// created for every new certificate to mitigate
+	// will be reused as long as they match KeySource (when
+	// KeySource is a StandardKeyGenerator). Otherwise, a new
+	// key will be created for every new certificate to mitigate
 	// pinning and reduce the scope of key compromise.
 	// Default: false (do not reuse keys).
 	ReusePrivateKeys bool
@@ -884,6 +890,14 @@ func (cfg *Config) reusePrivateKey(ctx context.Context, domain string) (privKey 
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		if !keyMatchesSource(privKey, cfg.KeySource) {
+			cfg.Logger.Info("stored private key does not match configured key source; skipping reuse",
+				zap.String("identifier", domain),
+				zap.String("issuer_key", issuer.IssuerKey()))
+			privKey = nil
+			privKeyPEM = nil
+			continue
+		}
 
 		// since the private key was found in storage for this issuer, move it
 		// to the front of the list so we prefer this issuer first
@@ -917,7 +931,7 @@ func (cfg *Config) storageHasMatchingCertResources(ctx context.Context, name str
 	}
 	certRes, err := cfg.loadCertResourceAnyIssuer(ctx, name, cfg.groundTruthStorage())
 	if err != nil {
-		return true // can't tell, so don't bother the CA
+		return !errors.Is(err, errUnusableCert) // recover from corrupt assets, but don't bother the CA on storage I/O errors
 	}
 	_, err = tls.X509KeyPair(certRes.CertificatePEM, certRes.PrivateKeyPEM)
 	return err == nil
@@ -1056,17 +1070,25 @@ func (cfg *Config) renewStoredCert(ctx context.Context, name string, force, retr
 
 		// reuse or generate new private key for CSR
 		var privateKey crypto.PrivateKey
+		reusedKey := false
 		if cfg.ReusePrivateKeys {
 			privateKey, err = PEMDecodePrivateKey(certRes.PrivateKeyPEM)
-		} else {
+			if err != nil {
+				return err
+			}
+			if keyMatchesSource(privateKey, cfg.KeySource) {
+				reusedKey = true
+			} else {
+				log.Info("stored private key does not match configured key source; generating new key",
+					zap.String("identifier", name))
+				privateKey = nil
+			}
+		}
+		if !reusedKey {
 			privateKey, err = cfg.KeySource.GenerateKey()
-		}
-		if err != nil {
-			return err
-		}
-
-		// if we generated a new key, make sure to replace its PEM encoding too!
-		if !cfg.ReusePrivateKeys {
+			if err != nil {
+				return err
+			}
 			certRes.PrivateKeyPEM, err = PEMEncodePrivateKey(privateKey)
 			if err != nil {
 				return err
@@ -1424,6 +1446,7 @@ func (cfg *Config) getACMEChallengeInfo(ctx context.Context, identifier string, 
 	var chalInfoBytes []byte
 	var tokenKey string
 	var challengeFound bool
+	var tlsALPNKeySource KeyGenerator
 	for _, issuer := range cfg.Issuers {
 		ds := distributedSolver{
 			storage:                cfg.Storage,
@@ -1434,6 +1457,9 @@ func (cfg *Config) getACMEChallengeInfo(ctx context.Context, identifier string, 
 		chalInfoBytes, err = cfg.Storage.Load(ctx, tokenKey)
 		if err == nil {
 			challengeFound = true
+			if acmeIss, ok := issuer.(*ACMEIssuer); ok {
+				tlsALPNKeySource = acmeIss.TLSALPNKeySource
+			}
 			break
 		}
 		if errors.Is(err, fs.ErrNotExist) {
@@ -1453,7 +1479,7 @@ func (cfg *Config) getACMEChallengeInfo(ctx context.Context, identifier string, 
 		return Challenge{}, false, fmt.Errorf("decoding challenge token file %s (corrupted?): %v", tokenKey, err)
 	}
 
-	return Challenge{Challenge: chalInfo}, true, nil
+	return Challenge{Challenge: chalInfo, tlsALPNKeySource: tlsALPNKeySource}, true, nil
 }
 
 func (cfg *Config) transformSubject(ctx context.Context, logger *zap.Logger, name string) string {
@@ -1578,7 +1604,7 @@ func (cfg *Config) managedCertNeedsRenewal(certRes CertificateResource, emitLogs
 		}
 	}
 	remaining := time.Until(expiresAt(certChain[0]))
-	return remaining, certChain[0], cfg.certNeedsRenewal(certChain[0], ari, emitLogs)
+	return remaining, certChain[0], cfg.certNeedsRenewal(certChain, ari, emitLogs)
 }
 
 func (cfg *Config) emit(ctx context.Context, eventName string, data map[string]any) error {

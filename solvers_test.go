@@ -16,6 +16,8 @@ package certmagic
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/tls"
 	"errors"
 	"net"
@@ -394,5 +396,52 @@ func TestDistributedChallengeRetry(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTLSALPNKeySource(t *testing.T) {
+	const domain = "alpn-keysource.example.test"
+	ctx := t.Context()
+	storage := &FileStorage{Path: t.TempDir()}
+
+	// Local helper respects custom key source.
+	chal := acme.Challenge{
+		Type:             acme.ChallengeTypeTLSALPN01,
+		Identifier:       acme.Identifier{Type: "dns", Value: domain},
+		Token:            "tok",
+		KeyAuthorization: "tok.thumb",
+	}
+	localCert, err := makeTLSALPNChallengeCert(chal, StandardKeyGenerator{KeyType: P521})
+	if err != nil {
+		t.Fatalf("makeTLSALPNChallengeCert: %v", err)
+	}
+	if pub, ok := localCert.Leaf.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P521() {
+		t.Fatalf("local TLS-ALPN cert key = %T, want ECDSA P-521", localCert.Leaf.PublicKey)
+	}
+
+	// Distributed peer lookup also uses the configured issuer's TLSALPNKeySource.
+	peerCfg := &Config{Storage: storage, Logger: defaultTestLogger}
+	peerIssuer := NewACMEIssuer(peerCfg, ACMEIssuer{
+		CA:               dummyCA,
+		TLSALPNKeySource: StandardKeyGenerator{KeyType: P521},
+	})
+	peerCfg.Issuers = []Issuer{peerIssuer}
+
+	ds := distributedSolver{
+		storage:                storage,
+		storageKeyIssuerPrefix: storageKeyACMECAPrefix(peerIssuer.IssuerKey()),
+		solver:                 noopChallengeSolver{},
+	}
+	if err := ds.Present(ctx, chal); err != nil {
+		t.Fatal(err)
+	}
+	defer ds.CleanUp(ctx, chal)
+
+	distCert, distributed, err := peerCfg.getTLSALPNChallengeCert(&tls.ClientHelloInfo{ServerName: domain})
+	if err != nil || !distributed {
+		t.Fatalf("getTLSALPNChallengeCert: distributed=%v err=%v", distributed, err)
+	}
+	if pub, ok := distCert.Leaf.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P521() {
+		t.Fatalf("distributed TLS-ALPN cert key = %T, want ECDSA P-521", distCert.Leaf.PublicKey)
 	}
 }

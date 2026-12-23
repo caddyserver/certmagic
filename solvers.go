@@ -16,6 +16,7 @@ package certmagic
 
 import (
 	"context"
+	"crypto"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -124,8 +125,24 @@ func (s *httpSolver) CleanUp(_ context.Context, _ acme.Challenge) error {
 // It must have an associated config and address on which to
 // serve the challenge.
 type tlsALPNSolver struct {
-	config  *Config
-	address string
+	config    *Config
+	address   string
+	keySource KeyGenerator
+}
+
+func makeTLSALPNChallengeCert(chal acme.Challenge, keySource KeyGenerator) (*tls.Certificate, error) {
+	if keySource == nil {
+		return acmez.TLSALPN01ChallengeCert(chal)
+	}
+	key, err := keySource.GenerateKey()
+	if err != nil {
+		return nil, fmt.Errorf("generating TLS-ALPN challenge key: %w", err)
+	}
+	signer, ok := key.(crypto.Signer)
+	if !ok {
+		return nil, fmt.Errorf("generated TLS-ALPN challenge key %T does not implement crypto.Signer", key)
+	}
+	return acmez.TLSALPN01ChallengeCertWithSigner(chal, signer)
 }
 
 // Present adds the certificate to the certificate cache and, if
@@ -135,7 +152,7 @@ func (s *tlsALPNSolver) Present(ctx context.Context, chal acme.Challenge) error 
 	// validation, so it only has to be done once (at least, by this instance;
 	// distributed solving does not have that luxury, oh well) - update the
 	// challenge data in memory to be the generated certificate
-	cert, err := acmez.TLSALPN01ChallengeCert(chal)
+	cert, err := makeTLSALPNChallengeCert(chal, s.keySource)
 	if err != nil {
 		return err
 	}
@@ -848,7 +865,8 @@ var (
 // data that can make it easier or more efficient to solve.
 type Challenge struct {
 	acme.Challenge
-	data any
+	data             any
+	tlsALPNKeySource KeyGenerator
 }
 
 // challengeKey returns the map key for a given challenge; it is the identifier

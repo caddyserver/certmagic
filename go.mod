@@ -4,7 +4,6 @@ go 1.26.0
 
 require (
 	github.com/caddyserver/zerossl v0.1.6
-	github.com/klauspost/cpuid/v2 v2.4.0
 	github.com/libdns/libdns v1.1.1
 	github.com/mholt/acmez/v3 v3.2.0
 	github.com/miekg/dns v1.1.73
@@ -17,6 +16,7 @@ require (
 )
 
 require (
+	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 )

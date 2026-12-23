@@ -22,7 +22,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -33,7 +32,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/klauspost/cpuid/v2"
 	"github.com/mholt/acmez/v3/acme"
 	"github.com/zeebo/blake3"
 	"go.uber.org/zap"
@@ -41,8 +39,8 @@ import (
 )
 
 // PEMEncodePrivateKey marshals a private key into a PEM-encoded block.
-// The private key must be one of *ecdsa.PrivateKey, *rsa.PrivateKey, or
-// *ed25519.PrivateKey.
+// The private key must be one of *ecdsa.PrivateKey, *rsa.PrivateKey,
+// ed25519.PrivateKey, or (on Go 1.27+) *mldsa.PrivateKey.
 func PEMEncodePrivateKey(key crypto.PrivateKey) ([]byte, error) {
 	keyBytes, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
@@ -193,6 +191,12 @@ func (cfg *Config) loadCertResourceAnyIssuer(ctx context.Context, certNamesKey s
 				// not a problem, but we need to remember the error
 				// in case we end up not finding any cert resources
 				// since we'll need an error to return in that case
+				if lastErr == nil {
+					lastErr = err
+				}
+				continue
+			}
+			if errors.Is(err, errUnusableCert) {
 				lastErr = err
 				continue
 			}
@@ -200,7 +204,8 @@ func (cfg *Config) loadCertResourceAnyIssuer(ctx context.Context, certNamesKey s
 		}
 		certs, err := parseCertsFromPEMBundle(certRes.CertificatePEM)
 		if err != nil {
-			return CertificateResource{}, err
+			lastErr = fmt.Errorf("%w: %w", errUnusableCert, err)
+			continue
 		}
 		certResources = append(certResources, decodedCertResource{
 			CertificateResource: certRes,
@@ -218,7 +223,7 @@ func (cfg *Config) loadCertResourceAnyIssuer(ctx context.Context, certNamesKey s
 					ari = *ariPtr
 				}
 			}
-			if !cfg.certNeedsRenewal(certs[0], ari, false) {
+			if !cfg.certNeedsRenewal(certs, ari, false) {
 				break
 			}
 		}
@@ -274,7 +279,7 @@ func (cfg *Config) loadCertResource(ctx context.Context, issuer Issuer, certName
 	}
 	err = json.Unmarshal(metaBytes, &certRes)
 	if err != nil {
-		return CertificateResource{}, fmt.Errorf("decoding certificate metadata: %v", err)
+		return CertificateResource{}, fmt.Errorf("%w: decoding certificate metadata: %w", errUnusableCert, err)
 	}
 
 	// the local cache only learns of renewals this instance does, so a cached
@@ -320,37 +325,6 @@ func namesFromCSR(csr *x509.CertificateRequest) []string {
 	return nameSet
 }
 
-// preferredDefaultCipherSuites returns an appropriate
-// cipher suite to use depending on hardware support
-// for AES-NI.
-//
-// See https://github.com/mholt/caddy/issues/1674
-func preferredDefaultCipherSuites() []uint16 {
-	if cpuid.CPU.Supports(cpuid.AESNI) {
-		return defaultCiphersPreferAES
-	}
-	return defaultCiphersPreferChaCha
-}
-
-var (
-	defaultCiphersPreferAES = []uint16{
-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
-		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
-	}
-	defaultCiphersPreferChaCha = []uint16{
-		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
-		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-	}
-)
-
 // StandardKeyGenerator is the standard, in-memory key source
 // that uses crypto/rand.
 type StandardKeyGenerator struct {
@@ -368,6 +342,8 @@ func (kg StandardKeyGenerator) GenerateKey() (crypto.PrivateKey, error) {
 		return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	case "", P384:
 		return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	case P521:
+		return ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	case RSA2048:
 		return rsa.GenerateKey(rand.Reader, 2048)
 	case RSA3072:
@@ -386,6 +362,56 @@ func (kg StandardKeyGenerator) GenerateKey() (crypto.PrivateKey, error) {
 	return nil, fmt.Errorf("unrecognized or unsupported key type: %s", kg.KeyType)
 }
 
+// keyMatchesSource reports whether priv matches the key type configured on ks.
+// If ks is nil or not a StandardKeyGenerator, it returns true because we cannot
+// inspect what key type a custom generator produces.
+func keyMatchesSource(priv crypto.PrivateKey, ks KeyGenerator) bool {
+	var kt KeyType
+	switch g := ks.(type) {
+	case StandardKeyGenerator:
+		kt = g.KeyType
+	case *StandardKeyGenerator:
+		if g == nil {
+			return true
+		}
+		kt = g.KeyType
+	default:
+		return true
+	}
+	return keyMatchesKeyType(priv, kt)
+}
+
+func keyMatchesKeyType(priv crypto.PrivateKey, kt KeyType) bool {
+	switch kt {
+	case ED25519:
+		_, ok := priv.(ed25519.PrivateKey)
+		return ok
+	case P256:
+		k, ok := priv.(*ecdsa.PrivateKey)
+		return ok && k.Curve == elliptic.P256()
+	case "", P384:
+		k, ok := priv.(*ecdsa.PrivateKey)
+		return ok && k.Curve == elliptic.P384()
+	case P521:
+		k, ok := priv.(*ecdsa.PrivateKey)
+		return ok && k.Curve == elliptic.P521()
+	case RSA2048:
+		k, ok := priv.(*rsa.PrivateKey)
+		return ok && k.N.BitLen() == 2048
+	case RSA3072:
+		k, ok := priv.(*rsa.PrivateKey)
+		return ok && k.N.BitLen() == 3072
+	case RSA4096:
+		k, ok := priv.(*rsa.PrivateKey)
+		return ok && k.N.BitLen() == 4096
+	case RSA8192:
+		k, ok := priv.(*rsa.PrivateKey)
+		return ok && k.N.BitLen() == 8192
+	default:
+		return maybePQCKeyMatches(priv, kt)
+	}
+}
+
 // DefaultKeyGenerator is the default key source.
 var DefaultKeyGenerator = StandardKeyGenerator{KeyType: P384}
 
@@ -397,8 +423,14 @@ const (
 	ED25519 = KeyType("ed25519")
 	P256    = KeyType("p256")
 	P384    = KeyType("p384")
+	P521    = KeyType("p521")
 	RSA2048 = KeyType("rsa2048")
 	RSA3072 = KeyType("rsa3072")
 	RSA4096 = KeyType("rsa4096")
 	RSA8192 = KeyType("rsa8192")
+
+	// Post-quantum ML-DSA key types (FIPS 204; require Go 1.27 or later).
+	MLDSA44 = KeyType("mldsa44")
+	MLDSA65 = KeyType("mldsa65")
+	MLDSA87 = KeyType("mldsa87")
 )

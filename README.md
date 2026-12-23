@@ -395,12 +395,18 @@ const rollout = 3 * 24 * time.Hour
 
 certmagic.Default.KeySource = certmagic.StandardKeyGenerator{KeyType: certmagic.P384}
 certmagic.Default.ReusePrivateKeys = false
-certmagic.Default.RenewAt = func(leaf *x509.Certificate) time.Time {
-	key, ok := leaf.PublicKey.(*ecdsa.PublicKey)
-	if !ok || key.Curve != elliptic.P256() {
+certmagic.Default.RenewAt = func(chain []*x509.Certificate) time.Time {
+	hasP256 := false
+	for _, cert := range chain {
+		if key, ok := cert.PublicKey.(*ecdsa.PublicKey); ok && key.Curve == elliptic.P256() {
+			hasP256 = true
+			break
+		}
+	}
+	if !hasP256 {
 		return time.Time{}
 	}
-	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	sum := sha256.Sum256(chain[0].RawSubjectPublicKeyInfo)
 	offset := binary.BigEndian.Uint64(sum[:8]) % uint64(rollout)
 	return start.Add(time.Duration(offset))
 }
@@ -595,7 +601,7 @@ If you write a Storage implementation, please add it to the [project wiki](https
 
 ### Externally managed ACME account keys
 
-If an HSM or KMS holds your ACME account key, supply a [`crypto.Signer`](https://pkg.go.dev/crypto#Signer) with a stable RSA or ECDSA public key. For example, given a CertMagic config `cfg` and a concurrency-safe `signer` from your provider:
+If an HSM or KMS holds your ACME account key, supply a [`crypto.Signer`](https://pkg.go.dev/crypto#Signer) with a stable RSA, ECDSA (P-256, P-384, or P-521), or (on Go 1.27+) ML-DSA (44, 65, or 87) public key. For example, given a CertMagic config `cfg` and a concurrency-safe `signer` from your provider:
 
 ```go
 issuer := certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{

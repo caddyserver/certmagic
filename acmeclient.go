@@ -228,8 +228,9 @@ func (iss *ACMEIssuer) newACMEClient(useTestCA bool) (*acmez.Client, error) {
 		}
 		if !iss.DisableTLSALPNChallenge {
 			client.ChallengeSolvers[acme.ChallengeTypeTLSALPN01] = &tlsALPNSolver{
-				config:  iss.config,
-				address: net.JoinHostPort(iss.ListenHost, strconv.Itoa(iss.getTLSALPNPort())),
+				config:    iss.config,
+				address:   net.JoinHostPort(iss.ListenHost, strconv.Itoa(iss.getTLSALPNPort())),
+				keySource: iss.TLSALPNKeySource,
 			}
 		}
 

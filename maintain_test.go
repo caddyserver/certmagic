@@ -386,7 +386,7 @@ func TestRenewAt(t *testing.T) {
 				certCache:  &Cache{},
 				Logger:     defaultTestLogger,
 				DisableARI: tc.disableARI,
-				RenewAt:    func(*x509.Certificate) time.Time { return tc.at },
+				RenewAt:    func([]*x509.Certificate) time.Time { return tc.at },
 			}
 			cert := Certificate{Certificate: tls.Certificate{Leaf: leaf}, ari: acme.RenewalInfo{SelectedTime: tc.ari}}
 			if got := cert.NeedsRenewal(cfg); got != tc.want {
@@ -444,8 +444,8 @@ func TestRenewAtKeyRotation(t *testing.T) {
 					cfg.OnDemand = &OnDemandConfig{}
 				}
 				at := time.Now().Add(48 * time.Hour)
-				cfg.RenewAt = func(leaf *x509.Certificate) time.Time {
-					if key, ok := leaf.PublicKey.(*ecdsa.PublicKey); ok && key.Curve == elliptic.P256() {
+				cfg.RenewAt = func(chain []*x509.Certificate) time.Time {
+					if key, ok := chain[0].PublicKey.(*ecdsa.PublicKey); ok && key.Curve == elliptic.P256() {
 						return at
 					}
 					return time.Time{}
@@ -512,8 +512,8 @@ func TestRenewAtPeerAlreadyRenewed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.RenewAt = func(leaf *x509.Certificate) time.Time {
-		if leaf.Equal(old.Leaf) {
+	cfg.RenewAt = func(chain []*x509.Certificate) time.Time {
+		if chain[0].Equal(old.Leaf) {
 			return now
 		}
 		return time.Time{}
@@ -538,7 +538,7 @@ func TestRenewAtReplacementStillMatches(t *testing.T) {
 	cfg := &Config{
 		certCache: &Cache{},
 		Logger:    defaultTestLogger,
-		RenewAt:   func(*x509.Certificate) time.Time { return at },
+		RenewAt:   func([]*x509.Certificate) time.Time { return at },
 	}
 	for _, tc := range []struct {
 		notBefore time.Time
@@ -553,6 +553,108 @@ func TestRenewAtReplacementStillMatches(t *testing.T) {
 		if got := cert.NeedsRenewal(cfg); got != tc.want {
 			t.Errorf("NotBefore %v after scheduled time: NeedsRenewal = %v, want %v", tc.notBefore.Sub(at), got, tc.want)
 		}
+	}
+}
+
+// RenewAt receives the full parsed chain so policies can trigger early renewal
+// when an intermediate CA uses a deprecated key (such as ECDSA P-256), even if
+// the leaf itself uses P-384.
+func TestRenewAtInspectsIntermediateChain(t *testing.T) {
+	now := time.Now()
+	past := now.Add(-time.Hour)
+
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKeyPEM, err := PEMEncodePrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeChain := func(t *testing.T, caKey *ecdsa.PrivateKey, cn string) []byte {
+		t.Helper()
+		caTmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: cn},
+			NotBefore:             now.Add(-48 * time.Hour),
+			NotAfter:              now.Add(365 * 24 * time.Hour),
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign,
+		}
+		caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caCert, err := x509.ParseCertificate(caDER)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leafTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			DNSNames:     []string{"chain.example"},
+			NotBefore:    now.Add(-24 * time.Hour),
+			NotAfter:     now.Add(60 * 24 * time.Hour),
+		}
+		leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, leafKey.Public(), caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(
+			pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+			pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})...,
+		)
+	}
+
+	p256InterChainPEM := makeChain(t, p256Key, "P-256 Intermediate")
+	p384InterChainPEM := makeChain(t, p384Key, "P-384 Intermediate")
+
+	cfg := &Config{
+		certCache:  &Cache{},
+		Logger:     defaultTestLogger,
+		DisableARI: true,
+		RenewAt: func(chain []*x509.Certificate) time.Time {
+			for _, c := range chain {
+				if key, ok := c.PublicKey.(*ecdsa.PublicKey); ok && key.Curve == elliptic.P256() {
+					return past
+				}
+			}
+			return time.Time{}
+		},
+	}
+
+	// Both cached Certificate.NeedsRenewal and storage-backed managedCertNeedsRenewal
+	// must trigger renewal for the P-384 leaf signed by a P-256 intermediate,
+	// and must not trigger for the P-384 leaf signed by a P-384 intermediate.
+	p256Cert, err := makeCertificate(p256InterChainPEM, leafKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p256Cert.NeedsRenewal(cfg) {
+		t.Fatal("expected P-384 leaf with P-256 intermediate to need renewal")
+	}
+	if _, _, needs := cfg.managedCertNeedsRenewal(CertificateResource{CertificatePEM: p256InterChainPEM}, false); !needs {
+		t.Fatal("expected managedCertNeedsRenewal=true for P-256 intermediate chain")
+	}
+
+	p384Cert, err := makeCertificate(p384InterChainPEM, leafKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p384Cert.NeedsRenewal(cfg) {
+		t.Fatal("expected P-384 leaf with P-384 intermediate not to need renewal")
+	}
+	if _, _, needs := cfg.managedCertNeedsRenewal(CertificateResource{CertificatePEM: p384InterChainPEM}, false); needs {
+		t.Fatal("expected managedCertNeedsRenewal=false for P-384 intermediate chain")
 	}
 }
 
