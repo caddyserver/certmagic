@@ -79,7 +79,7 @@ func TestStapleOCSP(t *testing.T) {
 	t.Run("disabled", func(t *testing.T) {
 		cert := mustMakeCertificate(t, certWithOCSPServer, certKey)
 		config := OCSPConfig{DisableStapling: true}
-		err := stapleOCSP(ctx, config, storage, &cert, nil)
+		err := stapleOCSP(ctx, config, storage, &cert, nil, defaultTestLogger)
 		if err != nil {
 			t.Error("unexpected error:", err)
 		} else if cert.Certificate.OCSPStaple != nil {
@@ -88,7 +88,7 @@ func TestStapleOCSP(t *testing.T) {
 	})
 	t.Run("no OCSP server", func(t *testing.T) {
 		cert := mustMakeCertificate(t, certWithoutOCSPServer, certKey)
-		err := stapleOCSP(ctx, OCSPConfig{}, storage, &cert, nil)
+		err := stapleOCSP(ctx, OCSPConfig{}, storage, &cert, nil, defaultTestLogger)
 		if !errors.Is(err, ErrNoOCSPServerSpecified) {
 			t.Error("expected ErrNoOCSPServerSpecified in error", err)
 		}
@@ -123,7 +123,7 @@ func TestStapleOCSP(t *testing.T) {
 		responses[cert.Leaf.SerialNumber.String()] = r
 
 		bundle := []byte(certWithOCSPServer + "\n" + caCert)
-		err = stapleOCSP(ctx, config, storage, &cert, bundle)
+		err = stapleOCSP(ctx, config, storage, &cert, bundle, defaultTestLogger)
 		if err != nil {
 			t.Error("unexpected error:", err)
 		} else if !bytes.Equal(cert.Certificate.OCSPStaple, r) {
@@ -144,7 +144,7 @@ func TestStapleOCSP(t *testing.T) {
 		responses[cert.Leaf.SerialNumber.String()] = r
 
 		bundle := []byte(certWithOCSPServer + "\n" + caCert)
-		err = stapleOCSP(ctx, config, storage, &cert, bundle)
+		err = stapleOCSP(ctx, config, storage, &cert, bundle, defaultTestLogger)
 		if err != nil {
 			t.Error("unexpected error:", err)
 		} else if cert.Certificate.OCSPStaple != nil {
@@ -153,7 +153,7 @@ func TestStapleOCSP(t *testing.T) {
 	})
 	t.Run("no issuing cert", func(t *testing.T) {
 		cert := mustMakeCertificate(t, certWithOCSPServer, certKey)
-		err := stapleOCSP(ctx, config, storage, &cert, nil)
+		err := stapleOCSP(ctx, config, storage, &cert, nil, defaultTestLogger)
 		expected := "no OCSP stapling for [ocsp test certificate]: " +
 			"no URL to issuing certificate"
 		if err == nil || err.Error() != expected {
@@ -321,7 +321,7 @@ func TestStapleOCSPDelegatedResponderAuthorization(t *testing.T) {
 			}
 			storage := &FileStorage{Path: t.TempDir()}
 
-			err = stapleOCSP(context.Background(), config, storage, &cert, bundle)
+			err = stapleOCSP(context.Background(), config, storage, &cert, bundle, defaultTestLogger)
 			if tc.wantErr != "" {
 				if err == nil {
 					t.Fatalf("expected error containing %q, got nil", tc.wantErr)

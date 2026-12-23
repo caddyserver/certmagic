@@ -15,20 +15,35 @@
 package certmagic
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
-
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 )
 
-var defaultTestLogger = zap.New(zapcore.NewCore(
-	zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig()),
-	os.Stderr,
-	zap.DebugLevel,
-))
+var defaultTestLogger = slog.New(slog.DiscardHandler)
+
+func newTestManager(t *testing.T, opts Options) *Manager {
+	t.Helper()
+	if opts.Storage == nil {
+		opts.Storage = &FileStorage{Path: t.TempDir()}
+	}
+	if opts.Logger == nil {
+		opts.Logger = defaultTestLogger
+	}
+	if !opts.DisableMaintenance && opts.RenewCheckInterval == 0 {
+		opts.DisableMaintenance = true
+	}
+	mgr, err := New(opts)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	t.Cleanup(func() {
+		_ = mgr.Close(t.Context())
+	})
+	return mgr
+}
 
 func TestDataDir(t *testing.T) {
 	home := t.TempDir()

@@ -1,5 +1,3 @@
-//go:build go1.27
-
 package certmagic
 
 import (
@@ -82,18 +80,13 @@ func TestMLDSAKeyGenEncodeDecodeAndMatches(t *testing.T) {
 
 func TestMLDSACSRValidateAndTLS13Handshake(t *testing.T) {
 	const domain = "pq.example.com"
-	cfg := newWithCache(&Cache{
-		cache:      make(map[string]Certificate),
-		cacheIndex: make(map[string][]string),
-		logger:     defaultTestLogger,
-	}, Config{
-		Storage:   &FileStorage{Path: t.TempDir()},
-		KeySource: StandardKeyGenerator{KeyType: MLDSA44},
-		OCSP:      OCSPConfig{DisableStapling: true},
-		Logger:    defaultTestLogger,
+	mgr := newTestManager(t, Options{
+		Policy: Policy{
+			KeyType: MLDSA44,
+			OCSP:    OCSPConfig{DisableStapling: true},
+		},
 	})
 
-	// Create an ML-DSA-65 root CA and issue an ML-DSA-44 leaf certificate from a CertMagic CSR.
 	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +109,7 @@ func TestMLDSACSRValidateAndTLS13Handshake(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	leafKey, err := cfg.KeySource.GenerateKey()
+	leafKey, err := (StandardKeyGenerator{KeyType: MLDSA44}).GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +117,7 @@ func TestMLDSACSRValidateAndTLS13Handshake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	csr, err := cfg.generateCSR(leafKey, []string{domain}, false)
+	csr, err := GenerateCSR(leafKey, []string{domain})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,12 +139,12 @@ func TestMLDSACSRValidateAndTLS13Handshake(t *testing.T) {
 	}
 	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
 
-	if err := validateIssuedCertificate(&IssuedCertificate{Certificate: leafPEM}, leafKeyPEM, csr); err != nil {
-		t.Fatalf("validateIssuedCertificate(ML-DSA): %v", err)
+	if err := ValidateIssuedCertificate(&IssuedCertificate{Chain: CertificateChain{ChainPEM: leafPEM}}, leafKeyPEM, csr); err != nil {
+		t.Fatalf("ValidateIssuedCertificate(ML-DSA): %v", err)
 	}
 
-	if _, err := cfg.CacheUnmanagedCertificatePEMBytes(t.Context(), leafPEM, leafKeyPEM, nil); err != nil {
-		t.Fatalf("CacheUnmanagedCertificatePEMBytes(ML-DSA): %v", err)
+	if _, err := mgr.AddUnmanagedPEM(t.Context(), leafPEM, leafKeyPEM, UnmanagedOptions{}); err != nil {
+		t.Fatalf("AddUnmanagedPEM(ML-DSA): %v", err)
 	}
 
 	roots := x509.NewCertPool()
@@ -162,7 +155,7 @@ func TestMLDSACSRValidateAndTLS13Handshake(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	srv := tls.Server(a, cfg.TLSConfig())
+	srv := tls.Server(a, mgr.TLSConfig())
 	cli := tls.Client(b, &tls.Config{ServerName: domain, RootCAs: roots})
 	srvErr := make(chan error, 1)
 	go func() { srvErr <- srv.HandshakeContext(ctx) }()
@@ -266,28 +259,32 @@ func TestMLDSAAccountKeyAndRollover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := &Config{Storage: &FileStorage{Path: t.TempDir()}, Logger: defaultTestLogger}
-	issSigner := NewACMEIssuer(cfg, ACMEIssuer{
-		CA:         srv.URL + "/directory",
-		AccountKey: &testAccountSigner{mldsaKey},
-		Agreed:     true,
-	})
-	if _, err := issSigner.newACMEClientWithAccount(ctx, false, false); err != nil {
-		t.Fatalf("registering ML-DSA AccountKey: %v", err)
+	env1 := IssuerEnv{Storage: &FileStorage{Path: t.TempDir()}, Logger: defaultTestLogger}
+	issSigner := &ACMEIssuer{
+		CA: srv.URL + "/directory",
+		Account: ACMEAccountConfig{
+			Key:    &testAccountSigner{mldsaKey},
+			Agreed: true,
+		},
+	}
+	if _, err := issSigner.newACMEClientWithAccount(ctx, env1, false, false); err != nil {
+		t.Fatalf("registering ML-DSA Account.Key: %v", err)
 	}
 	if seenAccountAlg != "ML-DSA-44" || seenAccountKty != "AKP" {
 		t.Fatalf("got account JWS alg=%q kty=%q, want ML-DSA-44 / AKP", seenAccountAlg, seenAccountKty)
 	}
 
-	// 2. Roll over an existing ECDSA P-256 managed account to ML-DSA-44 via AccountKeySource.
+	// 2. Roll over an existing ECDSA P-256 managed account to ML-DSA-44 via Account.KeySource.
 	storage := &FileStorage{Path: t.TempDir()}
-	cfg2 := &Config{Storage: storage, Logger: defaultTestLogger}
-	iss := NewACMEIssuer(cfg2, ACMEIssuer{
-		CA:               srv.URL + "/directory",
-		Email:            "pqc@example.com",
-		AccountKeySource: StandardKeyGenerator{KeyType: MLDSA44},
-		Agreed:           true,
-	})
+	env2 := IssuerEnv{Storage: storage, Logger: defaultTestLogger}
+	iss := &ACMEIssuer{
+		CA: srv.URL + "/directory",
+		Account: ACMEAccountConfig{
+			Email:     "pqc@example.com",
+			KeySource: StandardKeyGenerator{KeyType: MLDSA44},
+			Agreed:    true,
+		},
+	}
 	oldKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -298,11 +295,11 @@ func TestMLDSAAccountKeyAndRollover(t *testing.T) {
 		Location:   srv.URL + "/acct/1",
 		PrivateKey: oldKey,
 	}
-	if err := iss.saveAccount(ctx, iss.CA, oldAcct); err != nil {
+	if err := iss.saveAccount(ctx, env2, iss.CA, oldAcct); err != nil {
 		t.Fatal(err)
 	}
 
-	updated, err := iss.RolloverAccountKey(ctx, nil)
+	updated, err := iss.RolloverAccountKey(ctx, env2, nil)
 	if err != nil {
 		t.Fatalf("RolloverAccountKey to ML-DSA-44: %v", err)
 	}
@@ -313,7 +310,7 @@ func TestMLDSAAccountKeyAndRollover(t *testing.T) {
 	if !ok || newKey.PublicKey().Parameters() != mldsa.MLDSA44() {
 		t.Fatalf("got updated key %T, want ML-DSA-44", updated.PrivateKey)
 	}
-	reloaded, err := iss.loadAccount(ctx, iss.CA, "pqc@example.com")
+	reloaded, err := iss.loadAccount(ctx, env2, iss.CA, "pqc@example.com")
 	if err != nil {
 		t.Fatalf("reloading rolled-over ML-DSA account: %v", err)
 	}

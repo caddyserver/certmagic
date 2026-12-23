@@ -19,6 +19,28 @@ import (
 
 const dummyCA = "https://example.com/acme/directory"
 
+func TestACMEIssuerZeroValueDefaults(t *testing.T) {
+	iss := &ACMEIssuer{}
+	if iss.effectiveCA() != LetsEncryptProductionCA {
+		t.Errorf("effectiveCA() = %q, want %q", iss.effectiveCA(), LetsEncryptProductionCA)
+	}
+	if iss.effectiveTestCA() != LetsEncryptStagingCA {
+		t.Errorf("effectiveTestCA() = %q, want %q", iss.effectiveTestCA(), LetsEncryptStagingCA)
+	}
+	if iss.IssuerKey() != "acme-v02.api.letsencrypt.org-directory" {
+		t.Errorf("IssuerKey() = %q, want v0.x-compatible key", iss.IssuerKey())
+	}
+
+	// Custom CA does NOT inherit Let's Encrypt staging as TestCA.
+	custom := &ACMEIssuer{CA: "https://ca.internal/directory", Profile: "mtcshortlived"}
+	if custom.effectiveTestCA() != "" {
+		t.Errorf("custom effectiveTestCA() = %q, want empty", custom.effectiveTestCA())
+	}
+	if custom.IssuerKey() != "ca.internal-directory__mtcshortlived" {
+		t.Errorf("IssuerKey() with profile = %q, want ca.internal-directory__mtcshortlived", custom.IssuerKey())
+	}
+}
+
 func TestACMEIssuerGetDirectory(t *testing.T) {
 	const terms = "https://example.com/terms"
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -31,78 +53,17 @@ func TestACMEIssuerGetDirectory(t *testing.T) {
 	defer srv.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
-	iss := NewACMEIssuer(&Config{Storage: &FileStorage{Path: t.TempDir()}, Logger: defaultTestLogger}, ACMEIssuer{
+	iss := &ACMEIssuer{
 		CA:           srv.URL + "/directory",
 		TestCA:       srv.URL + "/staging",
 		TrustedRoots: roots,
-	})
-	dir, err := iss.GetDirectory(t.Context())
+	}
+	dir, err := iss.GetDirectory(t.Context(), testEnv(&FileStorage{Path: t.TempDir()}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if dir.Meta == nil || dir.Meta.TermsOfService != terms {
 		t.Errorf("got metadata %+v, want terms %s", dir.Meta, terms)
-	}
-}
-
-func TestNewACMEIssuerInheritsDefaults(t *testing.T) {
-	oldDefaults := DefaultACME
-	t.Cleanup(func() { DefaultACME = oldDefaults })
-
-	smallest := true
-	DefaultACME.Profile = "shortlived"
-	DefaultACME.DisableDistributedSolvers = true
-	DefaultACME.PreferredChains = ChainPreference{Smallest: &smallest, RootCommonName: []string{"ISRG Root X2"}}
-	DefaultACME.AccountKeySource = StandardKeyGenerator{KeyType: P521}
-	DefaultACME.TLSALPNKeySource = StandardKeyGenerator{KeyType: P521}
-
-	cfg := &Config{Storage: &FileStorage{Path: t.TempDir()}, Logger: defaultTestLogger}
-	iss := NewACMEIssuer(cfg, ACMEIssuer{CA: dummyCA})
-
-	if iss.Profile != "shortlived" {
-		t.Errorf("Profile = %q, want %q", iss.Profile, "shortlived")
-	}
-	if !iss.DisableDistributedSolvers {
-		t.Error("DisableDistributedSolvers = false, want true")
-	}
-	if iss.PreferredChains.Smallest == nil || !*iss.PreferredChains.Smallest || len(iss.PreferredChains.RootCommonName) != 1 {
-		t.Errorf("PreferredChains = %+v, want inherited default", iss.PreferredChains)
-	}
-	if iss.AccountKeySource != DefaultACME.AccountKeySource {
-		t.Errorf("AccountKeySource = %#v, want %#v", iss.AccountKeySource, DefaultACME.AccountKeySource)
-	}
-	if iss.TLSALPNKeySource != DefaultACME.TLSALPNKeySource {
-		t.Errorf("TLSALPNKeySource = %#v, want %#v", iss.TLSALPNKeySource, DefaultACME.TLSALPNKeySource)
-	}
-
-	// Explicit values must not be overwritten by DefaultACME.
-	custom := NewACMEIssuer(cfg, ACMEIssuer{
-		CA:               dummyCA,
-		Profile:          "classic",
-		PreferredChains:  ChainPreference{AnyCommonName: []string{"YE1"}},
-		AccountKeySource: StandardKeyGenerator{KeyType: P384},
-		TLSALPNKeySource: StandardKeyGenerator{KeyType: P384},
-	})
-	if custom.Profile != "classic" {
-		t.Errorf("explicit Profile overwritten: got %q", custom.Profile)
-	}
-	if len(custom.PreferredChains.AnyCommonName) != 1 || custom.PreferredChains.Smallest != nil {
-		t.Errorf("explicit PreferredChains overwritten: got %+v", custom.PreferredChains)
-	}
-	if custom.AccountKeySource != (StandardKeyGenerator{KeyType: P384}) {
-		t.Errorf("explicit AccountKeySource overwritten: got %#v", custom.AccountKeySource)
-	}
-	if custom.TLSALPNKeySource != (StandardKeyGenerator{KeyType: P384}) {
-		t.Errorf("explicit TLSALPNKeySource overwritten: got %#v", custom.TLSALPNKeySource)
-	}
-
-	// Explicit Prefer predicate alone must prevent inheriting DefaultACME.PreferredChains.
-	predOnly := NewACMEIssuer(cfg, ACMEIssuer{
-		CA:              dummyCA,
-		PreferredChains: ChainPreference{Prefer: func([]*x509.Certificate) bool { return true }},
-	})
-	if predOnly.PreferredChains.Prefer == nil || predOnly.PreferredChains.Smallest != nil || len(predOnly.PreferredChains.RootCommonName) != 0 {
-		t.Errorf("explicit Prefer overwritten by DefaultACME: got %+v", predOnly.PreferredChains)
 	}
 }
 
@@ -165,26 +126,21 @@ func TestSelectPreferredChainPredicate(t *testing.T) {
 	}
 
 	iss := &ACMEIssuer{
-		Logger:          defaultTestLogger,
-		PreferredChains: ChainPreference{Prefer: noP256},
+		Chains: ChainPreference{Prefer: noP256},
 	}
 
-	// Skips corrupt and P-256 chains to pick the P-384 chain.
-	got := iss.selectPreferredChain([]acme.Certificate{badChain, p256Chain, p384Chain})
+	got := iss.selectPreferredChain([]acme.Certificate{badChain, p256Chain, p384Chain}, defaultTestLogger)
 	if got.URL != p384Chain.URL {
 		t.Fatalf("selectPreferredChain = %q, want %q", got.URL, p384Chain.URL)
 	}
 
-	// Falls back to AnyCommonName / RootCommonName when Prefer doesn't match,
-	// without panicking on corrupt chains.
 	issFallback := &ACMEIssuer{
-		Logger: defaultTestLogger,
-		PreferredChains: ChainPreference{
+		Chains: ChainPreference{
 			Prefer:         func([]*x509.Certificate) bool { return false },
 			RootCommonName: []string{"Modern P384 CA"},
 		},
 	}
-	got = issFallback.selectPreferredChain([]acme.Certificate{badChain, p256Chain, p384Chain})
+	got = issFallback.selectPreferredChain([]acme.Certificate{badChain, p256Chain, p384Chain}, defaultTestLogger)
 	if got.URL != p384Chain.URL {
 		t.Fatalf("fallback selectPreferredChain = %q, want %q", got.URL, p384Chain.URL)
 	}

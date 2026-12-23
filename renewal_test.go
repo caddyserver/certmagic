@@ -39,12 +39,12 @@ type renewalIssuer struct {
 	calls       int
 	fail        error
 	beforeIssue func()
-	extraNames  []string // additional SANs, before the requested ones
+	extraNames  []string
 }
 
 func (i *renewalIssuer) IssuerKey() string { return i.id }
 
-func (i *renewalIssuer) Issue(_ context.Context, csr *x509.CertificateRequest) (*IssuedCertificate, error) {
+func (i *renewalIssuer) Issue(_ context.Context, req IssueRequest) (*IssuedCertificate, error) {
 	i.calls++
 	if i.beforeIssue != nil {
 		i.beforeIssue()
@@ -54,18 +54,18 @@ func (i *renewalIssuer) Issue(_ context.Context, csr *x509.CertificateRequest) (
 	}
 	leaf := &x509.Certificate{
 		SerialNumber: big.NewInt(int64(i.calls)),
-		DNSNames:     append(i.extraNames[:len(i.extraNames):len(i.extraNames)], csr.DNSNames...),
+		DNSNames:     append(i.extraNames[:len(i.extraNames):len(i.extraNames)], req.CSR.DNSNames...),
 		NotBefore:    time.Now().Add(-time.Minute),
 		NotAfter:     time.Now().Add(90 * 24 * time.Hour),
 	}
-	der, err := x509.CreateCertificate(rand.Reader, leaf, i.ca, csr.PublicKey, i.key)
+	der, err := x509.CreateCertificate(rand.Reader, leaf, i.ca, req.CSR.PublicKey, i.key)
 	if err != nil {
 		return nil, err
 	}
-	return &IssuedCertificate{Certificate: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}, nil
+	return &IssuedCertificate{Chain: CertificateChain{ChainPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}}, nil
 }
 
-func newRenewalTest(t *testing.T, name string) (*Config, *renewalIssuer) {
+func newRenewalTest(t *testing.T, name string) (*Manager, *Policy, *renewalIssuer) {
 	t.Helper()
 	ca, key, _ := mustIssueTestCertificate(t, &x509.Certificate{
 		SerialNumber:          big.NewInt(100),
@@ -75,27 +75,21 @@ func newRenewalTest(t *testing.T, name string) (*Config, *renewalIssuer) {
 		BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign,
 	}, nil, nil)
 	issuer := &renewalIssuer{id: "renewal-test", ca: ca, key: key}
-	cache := &Cache{
-		cache:      make(map[string]Certificate),
-		cacheIndex: make(map[string][]string),
-		logger:     defaultTestLogger,
+	policy := Policy{
+		Issuers: []Issuer{issuer},
+		OCSP:    OCSPConfig{DisableStapling: true},
 	}
-	cfg := newWithCache(cache, Config{
-		Storage: &FileStorage{Path: t.TempDir()}, Issuers: []Issuer{issuer},
-		Logger: defaultTestLogger, OCSP: OCSPConfig{DisableStapling: true},
-	})
-	if err := cfg.ObtainCertSync(t.Context(), name); err != nil {
+	mgr := newTestManager(t, Options{Policy: policy})
+	if err := mgr.Obtain(t.Context(), name); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cfg.CacheManagedCertificate(t.Context(), name); err != nil {
+	if _, err := mgr.CacheManagedCertificate(t.Context(), name); err != nil {
 		t.Fatal(err)
 	}
-	return cfg, issuer
+	return mgr, &policy, issuer
 }
 
-// Observe the leaf on a fresh verified connection, independent of the
-// certificate returned by the renewal call and the contents of storage.
-func servedLeaf(t *testing.T, cfg *Config, ca *x509.Certificate, name string) *x509.Certificate {
+func servedLeaf(t *testing.T, mgr *Manager, ca *x509.Certificate, name string) *x509.Certificate {
 	t.Helper()
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
@@ -104,7 +98,7 @@ func servedLeaf(t *testing.T, cfg *Config, ca *x509.Certificate, name string) *x
 	defer b.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	server := tls.Server(a, cfg.TLSConfig())
+	server := tls.Server(a, mgr.TLSConfig())
 	client := tls.Client(b, &tls.Config{ServerName: name, RootCAs: roots})
 	done := make(chan error, 1)
 	go func() { done <- server.HandshakeContext(ctx) }()
@@ -117,7 +111,7 @@ func servedLeaf(t *testing.T, cfg *Config, ca *x509.Certificate, name string) *x
 	return client.ConnectionState().PeerCertificates[0]
 }
 
-func TestRenewManagedCertificate(t *testing.T) {
+func TestRenewLiveCache(t *testing.T) {
 	const name = "site.example"
 	for _, tc := range []struct {
 		name                      string
@@ -128,22 +122,29 @@ func TestRenewManagedCertificate(t *testing.T) {
 		{"override reuse", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, issuer := newRenewalTest(t, name)
-			cfg.ReusePrivateKeys = tc.reuse
-			old := servedLeaf(t, cfg, issuer.ca, name)
-			renewed, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{RotateKey: tc.rotate})
+			mgr, policy, issuer := newRenewalTest(t, name)
+			policy.ReusePrivateKeys = tc.reuse
+			mgr.Reconfigure(ReconfigureOptions{Policy: policy})
+
+			old := servedLeaf(t, mgr, issuer.ca, name)
+			opts := []RenewOption{WithLiveCache()}
+			if tc.rotate {
+				opts = append(opts, WithRotateKey())
+			}
+			renewed, err := mgr.Renew(t.Context(), name, opts...)
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := servedLeaf(t, cfg, issuer.ca, name)
+			got := servedLeaf(t, mgr, issuer.ca, name)
 			if old.Equal(got) || !renewed.Leaf.Equal(got) {
 				t.Fatal("handshake did not serve the replacement")
 			}
 			changed := !bytes.Equal(old.RawSubjectPublicKeyInfo, got.RawSubjectPublicKeyInfo)
-			if changed != tc.wantNewKey || cfg.ReusePrivateKeys != tc.reuse {
-				t.Fatalf("key changed=%v, reuse policy=%v", changed, cfg.ReusePrivateKeys)
+			if changed != tc.wantNewKey {
+				t.Fatalf("key changed=%v, want %v", changed, tc.wantNewKey)
 			}
-			stored, err := cfg.loadManagedCertificate(t.Context(), name, cfg.Storage)
+			spec := mgr.specsForPolicy(t.Context(), policy)[0]
+			stored, err := mgr.loadManagedCertificate(t.Context(), policy, spec, name, mgr.storageFor(policy))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -163,46 +164,45 @@ func (s rejectRenewalStore) Store(ctx context.Context, key string, b []byte) err
 	return s.Storage.Store(ctx, key, b)
 }
 
-func TestRenewManagedCertificateFailure(t *testing.T) {
+func TestRenewLiveCacheFailure(t *testing.T) {
 	const name = "site.example"
 	for _, failure := range []string{"issuer", "storage", "missing assets", "denied"} {
 		t.Run(failure, func(t *testing.T) {
-			cfg, issuer := newRenewalTest(t, name)
-			old := servedLeaf(t, cfg, issuer.ca, name)
+			mgr, policy, issuer := newRenewalTest(t, name)
+			old := servedLeaf(t, mgr, issuer.ca, name)
 			switch failure {
 			case "issuer":
 				issuer.fail = errors.New("issuer unavailable")
 			case "storage":
-				cfg.Storage = rejectRenewalStore{cfg.Storage}
+				mgr.Reconfigure(ReconfigureOptions{Storage: rejectRenewalStore{mgr.storageFor(policy)}})
 			case "missing assets":
-				if err := cfg.Storage.Delete(t.Context(), StorageKeys.CertsSitePrefix(issuer.IssuerKey(), name)); err != nil {
+				if err := mgr.storageFor(policy).Delete(t.Context(), StorageKeys.CertsSitePrefix(issuer.IssuerKey(), name)); err != nil {
 					t.Fatal(err)
 				}
 			case "denied":
-				cfg.OnDemand = &OnDemandConfig{DecisionFunc: func(context.Context, string) error { return errors.New("denied") }}
+				policy.OnDemand = &OnDemandPolicy{DecisionFunc: func(context.Context, string) error { return errors.New("denied") }}
+				mgr.Reconfigure(ReconfigureOptions{Policy: policy})
 			}
-			if _, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{RotateKey: true}); err == nil {
+			if _, err := mgr.Renew(t.Context(), name, WithLiveCache(), WithRotateKey()); err == nil {
 				t.Fatal("expected renewal error")
 			}
 			if (failure == "denied" || failure == "missing assets") && issuer.calls != 1 {
 				t.Fatal("unexpected issuance attempt")
 			}
-			if !old.Equal(servedLeaf(t, cfg, issuer.ca, name)) {
+			if !old.Equal(servedLeaf(t, mgr, issuer.ca, name)) {
 				t.Fatal("lost working certificate after failed renewal")
 			}
 		})
 	}
 }
 
-// Unlike maintenance, a manual renewal must not
-// obtain a certificate that isn't in storage anymore.
-func TestRenewManagedCertificateMissingInStorage(t *testing.T) {
+func TestRenewLiveCacheMissingInStorage(t *testing.T) {
 	const name = "example.com"
-	cfg, issuer := newRenewalTest(t, name)
-	if err := cfg.Storage.Delete(t.Context(), StorageKeys.CertsSitePrefix(issuer.id, name)); err != nil {
+	mgr, policy, issuer := newRenewalTest(t, name)
+	if err := mgr.storageFor(policy).Delete(t.Context(), StorageKeys.CertsSitePrefix(issuer.id, name)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{}); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := mgr.Renew(t.Context(), name, WithLiveCache()); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("got error %v, want %v", err, fs.ErrNotExist)
 	}
 	if issuer.calls != 1 {
@@ -210,12 +210,11 @@ func TestRenewManagedCertificateMissingInStorage(t *testing.T) {
 	}
 }
 
-// The managed name must also come first here if the issuer adds others.
-func TestRenewManagedCertificateNameOrder(t *testing.T) {
+func TestRenewLiveCacheNameOrder(t *testing.T) {
 	const name = "www.example.com"
-	cfg, issuer := newRenewalTest(t, name)
+	mgr, _, issuer := newRenewalTest(t, name)
 	issuer.extraNames = []string{"example.com"}
-	cert, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{})
+	cert, err := mgr.Renew(t.Context(), name, WithLiveCache())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,32 +223,30 @@ func TestRenewManagedCertificateNameOrder(t *testing.T) {
 	}
 }
 
-func TestRenewManagedCertificateExactName(t *testing.T) {
-	cfg, issuer := newRenewalTest(t, "*.example.com")
+func TestRenewLiveCacheExactName(t *testing.T) {
+	mgr, _, issuer := newRenewalTest(t, "*.example.com")
 	for _, name := range []string{"unknown.test", "sub.example.com"} {
-		if _, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{}); err == nil {
+		if _, err := mgr.Renew(t.Context(), name, WithLiveCache()); err == nil {
 			t.Fatalf("renewed %q", name)
 		}
 	}
 	if issuer.calls != 1 {
 		t.Fatal("unexpected issuance")
 	}
-	cert, err := cfg.RenewManagedCertificate(t.Context(), "*.example.com", RenewOptions{})
+	cert, err := mgr.Renew(t.Context(), "*.example.com", WithLiveCache())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !servedLeaf(t, cfg, issuer.ca, "sub.example.com").Equal(cert.Leaf) {
+	if !servedLeaf(t, mgr, issuer.ca, "sub.example.com").Equal(cert.Leaf) {
 		t.Fatal("wildcard not replaced")
 	}
 }
 
-func TestRenewManagedCertificateConcurrent(t *testing.T) {
+func TestRenewLiveCacheConcurrent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// Advance virtual time after unlocking so FileStorage's refresh
-		// goroutines can observe the removed lock files and exit.
 		defer time.Sleep(2 * lockFreshnessInterval)
 		const name = "site.example"
-		cfg, issuer := newRenewalTest(t, name)
+		mgr, _, issuer := newRenewalTest(t, name)
 		started, release := make(chan struct{}), make(chan struct{})
 		issuer.beforeIssue = func() { close(started); <-release }
 		type result struct {
@@ -258,7 +255,7 @@ func TestRenewManagedCertificateConcurrent(t *testing.T) {
 		}
 		results := make(chan result, 2)
 		renew := func() {
-			c, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{})
+			c, err := mgr.Renew(t.Context(), name, WithLiveCache())
 			results <- result{c, err}
 		}
 		go renew()
@@ -266,7 +263,7 @@ func TestRenewManagedCertificateConcurrent(t *testing.T) {
 		waitCtx, cancel := context.WithCancel(t.Context())
 		waitErr := make(chan error, 1)
 		go func() {
-			_, err := cfg.RenewManagedCertificate(waitCtx, name, RenewOptions{})
+			_, err := mgr.Renew(waitCtx, name, WithLiveCache())
 			waitErr <- err
 		}()
 		synctest.Wait()
@@ -284,62 +281,63 @@ func TestRenewManagedCertificateConcurrent(t *testing.T) {
 	})
 }
 
-func TestRenewManagedCertificateUnmanaged(t *testing.T) {
+func TestRenewLiveCacheUnmanaged(t *testing.T) {
 	const name = "unmanaged.example"
-	cfg, issuer := newRenewalTest(t, "other.example")
+	mgr, _, issuer := newRenewalTest(t, "other.example")
 	res := testIssuedCertResource(t, issuer, name, time.Now())
-	if _, err := cfg.CacheUnmanagedCertificatePEMBytes(t.Context(), res.CertificatePEM, res.PrivateKeyPEM, nil); err != nil {
+	if _, err := mgr.AddUnmanagedPEM(t.Context(), res.CertificatePEM, res.PrivateKeyPEM, UnmanagedOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{}); err == nil || issuer.calls != 1 {
+	if _, err := mgr.Renew(t.Context(), name, WithLiveCache()); err == nil || issuer.calls != 1 {
 		t.Fatalf("unmanaged renewal: %v, issuance attempts %d", err, issuer.calls)
 	}
 }
 
-func TestRenewManagedCertificateIssuerFallback(t *testing.T) {
+func TestRenewLiveCacheIssuerFallback(t *testing.T) {
 	const name = "site.example"
-	cfg, first := newRenewalTest(t, name)
-	old := servedLeaf(t, cfg, first.ca, name)
+	mgr, policy, first := newRenewalTest(t, name)
+	old := servedLeaf(t, mgr, first.ca, name)
 	first.fail = errors.New("issuer unavailable")
 	fallback := &renewalIssuer{id: "fallback", ca: first.ca, key: first.key}
 	fallback.beforeIssue = func() {
-		if !servedLeaf(t, cfg, first.ca, name).Equal(old) {
+		if !servedLeaf(t, mgr, first.ca, name).Equal(old) {
 			t.Fatal("original certificate changed during issuance")
 		}
 	}
-	cfg.Issuers = append(cfg.Issuers, fallback)
-	cfg.LoadFirstUsableCert = true
-	fresh, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{})
+	policy.Issuers = append(policy.Issuers, fallback)
+	policy.LoadFirstUsableCert = true
+	mgr.Reconfigure(ReconfigureOptions{Policy: policy})
+
+	fresh, err := mgr.Renew(t.Context(), name, WithLiveCache())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fresh.issuerKey != fallback.id || fresh.Leaf.Equal(old) || !servedLeaf(t, cfg, first.ca, name).Equal(fresh.Leaf) {
-		t.Fatal("expected the replacement from the fallback issuer to be served")
+	if fresh.issuerKey != fallback.id || fresh.Leaf.Equal(old) || !servedLeaf(t, mgr, first.ca, name).Equal(fresh.Leaf) {
+		t.Fatal("expected replacement from fallback issuer to be served")
 	}
 }
 
-// Maintenance may replace the cached certificate with one that
-// was just renewed while a forced renewal is already in progress.
-func TestRenewManagedCertificateDuringMaintenance(t *testing.T) {
+func TestRenewLiveCacheDuringMaintenance(t *testing.T) {
 	const name = "site.example"
-	cfg, issuer := newRenewalTest(t, name)
-	old := cfg.certCache.AllMatchingCertificates(name)[0]
-	if err := cfg.RenewCertSync(t.Context(), name, true); err != nil {
+	mgr, policy, issuer := newRenewalTest(t, name)
+	old := mgr.MatchingCertificates(name)[0]
+	if _, err := mgr.Renew(t.Context(), name, WithForce()); err != nil {
 		t.Fatal(err)
 	}
+	spec := mgr.specsForPolicy(t.Context(), policy)[0]
 	issuer.beforeIssue = func() {
-		if _, err := cfg.reloadManagedCertificate(t.Context(), old); err != nil {
+		if _, err := mgr.reloadManagedCertificate(t.Context(), policy, spec, old); err != nil {
 			t.Error(err)
 		}
 	}
-	fresh, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{})
+	fresh, err := mgr.Renew(t.Context(), name, WithLiveCache())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(cfg.certCache.AllMatchingCertificates(name)); n != 1 {
+	if n := len(mgr.MatchingCertificates(name)); n != 1 {
 		t.Errorf("expected one cached certificate, got %d", n)
 	}
-	if !servedLeaf(t, cfg, issuer.ca, name).Equal(fresh.Leaf) {
+	if !servedLeaf(t, mgr, issuer.ca, name).Equal(fresh.Leaf) {
 		t.Error("forced renewal is not served")
 	}
 }

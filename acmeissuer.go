@@ -17,13 +17,14 @@ package certmagic
 import (
 	"context"
 	"crypto"
-	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"net"
+	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,382 +32,322 @@ import (
 
 	"github.com/mholt/acmez/v3"
 	"github.com/mholt/acmez/v3/acme"
-	"go.uber.org/zap"
 )
 
-// ACMEIssuer gets certificates using ACME. It implements the PreChecker,
-// Issuer, and Revoker interfaces.
-//
-// It is NOT VALID to use an ACMEIssuer without calling NewACMEIssuer().
-// It fills in any default values from DefaultACME as well as setting up
-// internal state that is necessary for valid use. Always call
-// NewACMEIssuer() to get a valid ACMEIssuer value.
-type ACMEIssuer struct {
-	// The endpoint of the directory for the ACME
-	// CA we are to use
-	CA string
-
-	// TestCA is the endpoint of the directory for
-	// an ACME CA to use to test domain validation,
-	// but any certs obtained from this CA are
-	// discarded; it should perform real and valid
-	// ACME verifications, but probably should not
-	// issue real, publicly-trusted certificates
-	TestCA string
-
-	// Email is the address for creating or selecting an ACME account.
-	// If empty, CertMagic checks DefaultACME.Email, a previously
-	// discovered address in this process, then the most recent
-	// account for this CA in storage.
+// ACMEAccountConfig groups ACME account credentials and registration settings.
+type ACMEAccountConfig struct {
+	// Email is the contact address for creating or selecting an ACME account.
 	Email string
 
-	// The PEM-encoded private key of the ACME
-	// account to use; only needed if the account
-	// is already created on the server and
-	// can be looked up with the ACME protocol
-	AccountKeyPEM string
+	// Key signs ACME requests using an externally managed crypto.Signer
+	// (RSA, ECDSA P-256/P-384/P-521, or ML-DSA-44/65/87). Mutually exclusive
+	// with KeyPEM.
+	Key crypto.Signer `json:"-"`
 
-	// AccountKey signs ACME requests using an externally managed key.
-	// The signer must have a stable RSA, ECDSA (P-256, P-384, or P-521),
-	// or (on Go 1.27+) ML-DSA (44, 65, or 87) public key and support
-	// concurrent use. The same signer is used with TestCA, if configured.
-	// CertMagic looks up or registers the account and stores only its
-	// metadata. Mutually exclusive with AccountKeyPEM.
-	AccountKey crypto.Signer `json:"-"`
+	// KeyPEM is the PEM-encoded private key of an existing ACME account.
+	// Mutually exclusive with Key.
+	KeyPEM string
 
-	// AccountKeySource generates private keys for newly created ACME
-	// accounts (and for RolloverAccountKey when no explicit key is given).
-	// The generated key must implement crypto.Signer and be supported by
-	// the ACME CA (RSA, ECDSA P-256/P-384/P-521, or on Go 1.27+
-	// ML-DSA-44/65/87). If nil, defaults to ECDSA P-384. Ignored when
-	// AccountKey or AccountKeyPEM is set.
-	AccountKeySource KeyGenerator `json:"-"`
+	// KeySource generates private keys for newly created managed ACME accounts
+	// (and for RolloverAccountKey when no explicit key is supplied).
+	// Defaults to ECDSA P-384.
+	KeySource KeyGenerator `json:"-"`
 
-	// Set to true if agreed to the CA's
-	// subscriber agreement
+	// Agreed signifies agreement to the CA's terms of service.
 	Agreed bool
 
-	// An optional external account to associate
-	// with this ACME account
+	// ExternalAccount binds the ACME account via EAB (RFC 8555 §7.3.4).
 	ExternalAccount *acme.EAB
 
-	// Optionally select an ACME profile offered
-	// by the ACME server. The list of supported
-	// profile names can be obtained from the ACME
-	// server's directory endpoint. For details:
-	// https://datatracker.ietf.org/doc/draft-aaron-acme-profiles/
-	//
-	// (EXPERIMENTAL: Subject to change.)
-	Profile string
+	// OnNew is called before a new ACME account is registered with the CA.
+	OnNew func(context.Context, *ACMEIssuer, acme.Account) (acme.Account, error)
+}
 
-	// Optionally specify the validity period of
-	// the certificate(s) here as offsets from the
-	// approximate time of certificate issuance,
-	// but note that not all CAs support this
-	// (EXPERIMENTAL: Subject to change)
-	NotBefore, NotAfter time.Duration
+// ACMEChallengeConfig groups ACME domain validation challenge settings.
+type ACMEChallengeConfig struct {
+	// Solvers maps ACME challenge types (e.g., acme.ChallengeTypeDNS01,
+	// acme.ChallengeTypeDNSPersist01, acme.ChallengeTypeDNSAccount01, or
+	// custom solvers) to custom acmez.Solver implementations.
+	// When non-empty, only these solvers are enabled (HTTP-01 and TLS-ALPN-01
+	// are not added automatically unless explicitly included in Solvers).
+	Solvers map[string]acmez.Solver
 
-	// Disable all HTTP challenges
-	DisableHTTPChallenge bool
+	// DisableHTTP disables the built-in http-01 challenge solver.
+	DisableHTTP bool
 
-	// Disable all TLS-ALPN challenges
-	DisableTLSALPNChallenge bool
+	// DisableTLSALPN disables the built-in tls-alpn-01 challenge solver.
+	DisableTLSALPN bool
 
-	// TLSALPNKeySource optionally generates private keys for self-signed
-	// tls-alpn-01 challenge certificates (using acmez.TLSALPN01ChallengeCertWithSigner).
-	// The generated key must implement crypto.Signer and be supported by
-	// both crypto/tls and the CA's validator (for example, ML-DSA under
-	// GODEBUG=tlsauth=pq on Go 1.27+). If nil, acmez generates a fresh
-	// ECDSA P-384 key for each challenge.
+	// DisableDistributed disables writing challenge tokens to shared Storage
+	// (only in-process ChallengeRegistry is used; blind HTTP-01 fallback is
+	// still attempted for unrecognized tokens).
+	DisableDistributed bool
+
+	// TLSALPNKeySource optionally generates keys for self-signed tls-alpn-01
+	// challenge certificates (e.g., ML-DSA under GODEBUG=tlsauth=pq).
+	// If nil, acmez generates a fresh ECDSA P-384 key per challenge.
 	TLSALPNKeySource KeyGenerator `json:"-"`
 
-	// Disable distributed solving; avoids writing
-	// challenge info to storage backend and will
-	// only use data in memory to solve the HTTP and
-	// TLS-ALPN challenges; will still attempt to
-	// solve distributed HTTP challenges blindly by
-	// using available account and challenge token
-	// as read from request URI
-	DisableDistributedSolvers bool
-
-	// The host (ONLY the host, not port) to listen
-	// on if necessary to start a listener to solve
-	// an ACME challenge
+	// ListenHost is the bind host (without port) for standalone challenge listeners.
 	ListenHost string
 
-	// The alternate port to use for the ACME HTTP
-	// challenge; if non-empty, this port will be
-	// used instead of HTTPChallengePort to spin up
-	// a listener for the HTTP challenge
-	AltHTTPPort int
+	// HTTPPort overrides the port for the standalone HTTP-01 listener (default 80).
+	HTTPPort int
 
-	// The alternate port to use for the ACME
-	// TLS-ALPN challenge; the system must forward
-	// TLSALPNChallengePort to this port for
-	// challenge to succeed
-	AltTLSALPNPort int
-
-	// The solver for the dns-01 challenge;
-	// usually this is a DNS01Solver value
-	// from this package
-	DNS01Solver acmez.Solver
-
-	// TrustedRoots specifies a pool of root CA
-	// certificates to trust when communicating
-	// over a network to a peer.
-	TrustedRoots *x509.CertPool
-
-	// The maximum amount of time to allow for
-	// obtaining a certificate. If empty, the
-	// default from the underlying ACME lib is
-	// used. If set, it must not be too low so
-	// as to cancel challenges too early.
-	CertObtainTimeout time.Duration
-
-	// Address of custom DNS resolver to be used
-	// when communicating with ACME server
-	Resolver string
-
-	// Callback function that is called before a
-	// new ACME account is registered with the CA;
-	// it allows for last-second config changes
-	// of the ACMEIssuer and the Account.
-	// (TODO: this feature is still EXPERIMENTAL and subject to change)
-	NewAccountFunc func(context.Context, *ACMEIssuer, acme.Account) (acme.Account, error)
-
-	// Preferences for selecting alternate
-	// certificate chains
-	PreferredChains ChainPreference
-
-	// Set a logger to configure logging; a default
-	// logger must always be set; if no logging is
-	// desired, set this to zap.NewNop().
-	Logger *zap.Logger
-
-	// Set a http proxy to use when issuing a certificate.
-	// Default is http.ProxyFromEnvironment
-	HTTPProxy func(*http.Request) (*url.URL, error)
-
-	config     *Config
-	httpClient *http.Client
-
-	// Some fields are changed on-the-fly during
-	// certificate management. For example, the
-	// email might be implicitly discovered if not
-	// explicitly configured, and agreement might
-	// happen during the flow. Changing the exported
-	// fields field is racey (issue #195) so we
-	// control unexported fields that we can
-	// synchronize properly.
-	email  string
-	agreed bool
-	mu     *sync.Mutex // protects the above grouped fields, as well as entire struct during NewAccountFunc calls
+	// TLSALPNPort overrides the port for the standalone TLS-ALPN-01 listener (default 443).
+	TLSALPNPort int
 }
 
-// NewACMEIssuer constructs a valid ACMEIssuer based on a template
-// configuration; any empty values will be filled in by defaults in
-// DefaultACME, and if any required values are still empty, sensible
-// defaults will be used.
+// ValidityWindow optionally requests certificate NotBefore/NotAfter offsets
+// from issuance time (RFC 8555 §7.4).
+type ValidityWindow struct {
+	NotBefore time.Duration
+	NotAfter  time.Duration
+}
+
+// RateLimitConfig configures the internal ACME order throttle for an issuer.
+type RateLimitConfig struct {
+	Events int
+	Window time.Duration
+}
+
+// ChainPreference describes the client's preferred certificate chain when an
+// ACME CA offers alternate chains.
+type ChainPreference struct {
+	// Smallest prefers chains with fewest bytes when true, or largest when false.
+	Smallest *bool
+
+	// Prefer selects the first chain for which it returns true (after Smallest
+	// sorting). Evaluated before AnyCommonName and RootCommonName.
+	Prefer func(chain []*x509.Certificate) bool `json:"-"`
+
+	// AnyCommonName selects the first chain having any issuer with a matching CN.
+	AnyCommonName []string
+
+	// RootCommonName selects the first chain whose root has a matching CN.
+	RootCommonName []string
+}
+
+// ACMEIssuer obtains and manages certificates via the ACME protocol (RFC 8555,
+// RFC 9773 ARI, RFC 9964 ML-DSA accounts, ACME Profiles, MTC OptionalAlternates).
 //
-// Typically, you'll create the Config first with New() or NewDefault(),
-// then call NewACMEIssuer(), then assign the return value to the Issuers
-// field of the Config.
-func NewACMEIssuer(cfg *Config, template ACMEIssuer) *ACMEIssuer {
-	if cfg == nil {
-		panic("cannot make valid ACMEIssuer without an associated CertMagic config")
-	}
-	if template.CA == "" {
-		template.CA = DefaultACME.CA
-	}
-	if template.TestCA == "" && template.CA == DefaultACME.CA {
-		// only use the default test CA if the CA is also
-		// the default CA; no point in testing against
-		// Let's Encrypt's staging server if we are not
-		// using their production server too
-		template.TestCA = DefaultACME.TestCA
-	}
-	if template.Email == "" {
-		template.Email = DefaultACME.Email
-	}
-	if template.AccountKeyPEM == "" && template.AccountKey == nil {
-		template.AccountKey = DefaultACME.AccountKey
-		template.AccountKeyPEM = DefaultACME.AccountKeyPEM
-	}
-	if template.AccountKeySource == nil {
-		template.AccountKeySource = DefaultACME.AccountKeySource
-	}
-	if !template.Agreed {
-		template.Agreed = DefaultACME.Agreed
-	}
-	if template.ExternalAccount == nil {
-		template.ExternalAccount = DefaultACME.ExternalAccount
-	}
-	if template.Profile == "" {
-		template.Profile = DefaultACME.Profile
-	}
-	if template.NotBefore == 0 {
-		template.NotBefore = DefaultACME.NotBefore
-	}
-	if template.NotAfter == 0 {
-		template.NotAfter = DefaultACME.NotAfter
-	}
-	if !template.DisableHTTPChallenge {
-		template.DisableHTTPChallenge = DefaultACME.DisableHTTPChallenge
-	}
-	if !template.DisableTLSALPNChallenge {
-		template.DisableTLSALPNChallenge = DefaultACME.DisableTLSALPNChallenge
-	}
-	if template.TLSALPNKeySource == nil {
-		template.TLSALPNKeySource = DefaultACME.TLSALPNKeySource
-	}
-	if !template.DisableDistributedSolvers {
-		template.DisableDistributedSolvers = DefaultACME.DisableDistributedSolvers
-	}
-	if template.ListenHost == "" {
-		template.ListenHost = DefaultACME.ListenHost
-	}
-	if template.AltHTTPPort == 0 {
-		template.AltHTTPPort = DefaultACME.AltHTTPPort
-	}
-	if template.AltTLSALPNPort == 0 {
-		template.AltTLSALPNPort = DefaultACME.AltTLSALPNPort
-	}
-	if template.DNS01Solver == nil {
-		template.DNS01Solver = DefaultACME.DNS01Solver
-	}
-	if template.TrustedRoots == nil {
-		template.TrustedRoots = DefaultACME.TrustedRoots
-	}
-	if template.CertObtainTimeout == 0 {
-		template.CertObtainTimeout = DefaultACME.CertObtainTimeout
-	}
-	if template.Resolver == "" {
-		template.Resolver = DefaultACME.Resolver
-	}
-	if template.NewAccountFunc == nil {
-		template.NewAccountFunc = DefaultACME.NewAccountFunc
-	}
-	if template.PreferredChains.Smallest == nil &&
-		len(template.PreferredChains.RootCommonName) == 0 &&
-		len(template.PreferredChains.AnyCommonName) == 0 &&
-		template.PreferredChains.Prefer == nil {
-		template.PreferredChains = DefaultACME.PreferredChains
-	}
-	if template.Logger == nil {
-		template.Logger = DefaultACME.Logger
-	}
+// Its zero value is valid and ready to use with sensible defaults (Let's
+// Encrypt production CA, staging TestCA, ECDSA P-384 account keys, default
+// HTTP client). No constructor or back-pointer to Manager is required.
+type ACMEIssuer struct {
+	// CA is the ACME directory URL. Empty defaults to LetsEncryptProductionCA.
+	CA string
 
-	// absolutely do not allow a nil logger; that would panic
-	if template.Logger == nil {
-		template.Logger = defaultLogger
-	}
+	// TestCA is an optional staging/testing ACME directory used on retry
+	// attempts. When CA is empty (or LetsEncryptProductionCA) and TestCA is
+	// empty, defaults to LetsEncryptStagingCA.
+	TestCA string
 
-	if template.HTTPProxy == nil {
-		template.HTTPProxy = DefaultACME.HTTPProxy
-	}
-	if template.HTTPProxy == nil {
-		template.HTTPProxy = http.ProxyFromEnvironment
-	}
+	// Profile selects an ACME profile offered by the CA (e.g., "shortlived" or
+	// "mtcshortlived"). When non-empty, it is incorporated into IssuerKey().
+	Profile string
 
-	template.config = cfg
-	template.mu = new(sync.Mutex)
+	// MTCProfile optionally specifies the CA's Merkle Tree Certificate profile
+	// name for automatic dual-cert management under Policy{PQC: PQCPreferred}.
+	// If empty, CertMagic auto-discovers an MTC profile (such as "mtcshortlived")
+	// from the CA's ACME directory metadata.
+	MTCProfile string
 
-	// set up the dialer and transport / HTTP client
-	dialer := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 2 * time.Minute,
-	}
-	if template.Resolver != "" {
-		dialer.Resolver = &net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				return (&net.Dialer{
-					Timeout: 15 * time.Second,
-				}).DialContext(ctx, network, template.Resolver)
-			},
-		}
-	}
-	transport := &http.Transport{
-		Proxy:                 template.HTTPProxy,
-		DialContext:           dialer.DialContext,
-		TLSHandshakeTimeout:   30 * time.Second, // increase to 30s requested in #175
-		ResponseHeaderTimeout: 30 * time.Second, // increase to 30s requested in #175
-		ExpectContinueTimeout: 2 * time.Second,
-		ForceAttemptHTTP2:     true,
-	}
-	if template.TrustedRoots != nil {
-		transport.TLSClientConfig = &tls.Config{
-			RootCAs: template.TrustedRoots,
-		}
-	}
-	template.httpClient = &http.Client{
-		Transport: transport,
-		Timeout:   HTTPTimeout,
-	}
+	Account    ACMEAccountConfig
+	Challenges ACMEChallengeConfig
+	Chains     ChainPreference
+	Validity   ValidityWindow
 
-	return &template
+	// HTTPClient optionally overrides the HTTP client used for ACME requests.
+	// If nil, a lazily-initialized default client is created using TrustedRoots,
+	// Resolver, and HTTPProxy.
+	HTTPClient   *http.Client
+	TrustedRoots *x509.CertPool
+	Resolver     string
+	HTTPProxy    func(*http.Request) (*url.URL, error)
+
+	// PollTimeout caps how long to poll pending ACME orders/authorizations.
+	PollTimeout time.Duration
+
+	// RateLimit overrides the default internal order throttle (10 events / 10s).
+	RateLimit *RateLimitConfig
+
+	// UserAgent optionally prepends an application identifier to "CertMagic".
+	UserAgent string
+
+	// Logger optionally overrides the Manager's logger for this issuer.
+	Logger *slog.Logger
+
+	// Synchronized internal runtime state.
+	mu               sync.Mutex
+	email            string
+	agreed           bool
+	httpOnce         sync.Once
+	cachedHTTPClient *http.Client
+	dirMu            sync.Mutex
+	cachedDir        *acme.Directory
 }
 
-// IssuerKey returns the unique issuer key for the
-// configured CA endpoint.
+func (am *ACMEIssuer) effectiveCA() string {
+	if am.CA == "" {
+		return LetsEncryptProductionCA
+	}
+	return am.CA
+}
+
+func (am *ACMEIssuer) effectiveTestCA() string {
+	if am.TestCA != "" {
+		return am.TestCA
+	}
+	if am.CA == "" || am.CA == LetsEncryptProductionCA {
+		return LetsEncryptStagingCA
+	}
+	return ""
+}
+
+func (am *ACMEIssuer) loggerFor(env IssuerEnv) *slog.Logger {
+	if am.Logger != nil {
+		return am.Logger
+	}
+	return env.LoggerOrDefault()
+}
+
+// IssuerKey returns the unique issuer key for storage. When Profile is empty,
+// the format matches v0.x (e.g., "acme-v02.api.letsencrypt.org-directory").
+// When Profile is non-empty, "__<safeProfile>" is appended so different
+// profiles (such as MTC vs. classic) coexist cleanly in storage.
 func (am *ACMEIssuer) IssuerKey() string {
-	return am.issuerKey(am.CA)
+	base := am.issuerKeyForURL(am.effectiveCA())
+	if am.Profile != "" {
+		return base + "__" + StorageKeys.Safe(am.Profile)
+	}
+	return base
 }
 
-func (*ACMEIssuer) issuerKey(ca string) string {
+func (am *ACMEIssuer) issuerKeyForURL(ca string) string {
 	key := ca
 	if caURL, err := url.Parse(key); err == nil {
 		key = caURL.Host
 		if caURL.Path != "" {
-			// keep the path, but make sure it's a single
-			// component (i.e. no forward slashes, and for
-			// good measure, no backward slashes either)
 			const hyphen = "-"
-			repl := strings.NewReplacer(
-				"/", hyphen,
-				"\\", hyphen,
-			)
-			path := strings.Trim(repl.Replace(caURL.Path), hyphen)
-			if path != "" {
-				key += hyphen + path
+			repl := strings.NewReplacer("/", hyphen, "\\", hyphen)
+			p := strings.Trim(repl.Replace(caURL.Path), hyphen)
+			if p != "" {
+				key += hyphen + p
 			}
 		}
 	}
 	return key
 }
 
-func (iss *ACMEIssuer) getEmail() string {
-	iss.mu.Lock()
-	defer iss.mu.Unlock()
-	return iss.email
-}
-
-func (iss *ACMEIssuer) isAgreed() bool {
-	iss.mu.Lock()
-	defer iss.mu.Unlock()
-	return iss.agreed
-}
-
-// PreCheck performs a few simple checks before obtaining or
-// renewing a certificate with ACME, and returns whether this
-// batch is eligible for certificates. It also ensures that an
-// email address is available if possible.
-//
-// IP certificates via ACME are defined in RFC 8738.
-func (am *ACMEIssuer) PreCheck(ctx context.Context, names []string, interactive bool) error {
-	if am.AccountKey != nil && am.AccountKeyPEM != "" {
-		return fmt.Errorf("AccountKey and AccountKeyPEM are mutually exclusive")
+func (am *ACMEIssuer) getEmail() string {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if am.email != "" {
+		return am.email
 	}
-	publicCAsAndIPCerts := map[string]bool{ // map of public CAs to whether they support IP certificates (last updated: Q1 2024)
-		"api.letsencrypt.org": true,  // https://letsencrypt.org/2025/07/01/issuing-our-first-ip-address-certificate/
-		"acme.zerossl.com":    false, // only supported via their API, not ACME endpoint
-		"api.pki.goog":        true,  // https://pki.goog/faq/#faq-IPCerts
-		"api.buypass.com":     false, // https://community.buypass.com/t/h7hm76w/buypass-support-for-rfc-8738
+	return strings.TrimSpace(strings.ToLower(am.Account.Email))
+}
+
+func (am *ACMEIssuer) isAgreed() bool {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	return am.agreed || am.Account.Agreed
+}
+
+// TLSALPNKeySource implements [TLSALPNKeySourceProvider].
+func (am *ACMEIssuer) TLSALPNKeySource() KeyGenerator {
+	return am.Challenges.TLSALPNKeySource
+}
+
+// MTCCompanion implements [MTCCompanionProvider], synthesizing an opportunistic
+// MTC companion issuer sharing am's CA, account, solvers, and HTTP client when
+// Policy.PQC is PQCPreferred.
+func (am *ACMEIssuer) MTCCompanion(ctx context.Context, env IssuerEnv) (Issuer, KeyType, bool) {
+	profile := am.MTCProfile
+	if profile == "" {
+		// If the user explicitly configured a non-empty Profile without setting
+		// MTCProfile, don't second-guess their explicit profile selection.
+		if am.Profile != "" {
+			return nil, "", false
+		}
+		dir, err := am.cachedDirectory(ctx, env)
+		if err != nil || dir.Meta == nil || len(dir.Meta.Profiles) == 0 {
+			return nil, "", false
+		}
+		if _, ok := dir.Meta.Profiles["mtcshortlived"]; ok {
+			profile = "mtcshortlived"
+		} else {
+			// Deterministic scan for any profile name beginning with "mtc".
+			var names []string
+			for name := range dir.Meta.Profiles {
+				if strings.HasPrefix(strings.ToLower(name), "mtc") {
+					names = append(names, name)
+				}
+			}
+			if len(names) == 0 {
+				return nil, "", false
+			}
+			sort.Strings(names)
+			profile = names[0]
+		}
+	}
+
+	companion := &ACMEIssuer{
+		CA:           am.effectiveCA(),
+		TestCA:       am.effectiveTestCA(),
+		Profile:      profile,
+		Account:      am.Account,
+		Challenges:   am.Challenges,
+		Chains:       am.Chains,
+		Validity:     am.Validity,
+		HTTPClient:   am.getHTTPClient(),
+		TrustedRoots: am.TrustedRoots,
+		Resolver:     am.Resolver,
+		HTTPProxy:    am.HTTPProxy,
+		PollTimeout:  am.PollTimeout,
+		RateLimit:    am.RateLimit,
+		UserAgent:    am.UserAgent,
+		Logger:       am.Logger,
+	}
+	return companion, MLDSA44, true
+}
+
+func (am *ACMEIssuer) cachedDirectory(ctx context.Context, env IssuerEnv) (acme.Directory, error) {
+	am.dirMu.Lock()
+	if am.cachedDir != nil {
+		dir := *am.cachedDir
+		am.dirMu.Unlock()
+		return dir, nil
+	}
+	am.dirMu.Unlock()
+
+	dir, err := am.GetDirectory(ctx, env)
+	if err != nil {
+		return acme.Directory{}, err
+	}
+	am.dirMu.Lock()
+	am.cachedDir = &dir
+	am.dirMu.Unlock()
+	return dir, nil
+}
+
+// PreCheck implements [PreChecker].
+func (am *ACMEIssuer) PreCheck(ctx context.Context, env IssuerEnv, names []string, interactive bool) error {
+	if am.Account.Key != nil && am.Account.KeyPEM != "" {
+		return fmt.Errorf("Account.Key and Account.KeyPEM are mutually exclusive")
+	}
+	ca := am.effectiveCA()
+	publicCAsAndIPCerts := map[string]bool{
+		"api.letsencrypt.org": true,
+		"acme.zerossl.com":    false,
+		"api.pki.goog":        true,
+		"api.buypass.com":     false,
 		"acme.ssl.com":        false,
 	}
 	var publicCA, ipCertAllowed bool
 	for caSubstr, ipCert := range publicCAsAndIPCerts {
-		if strings.Contains(am.CA, caSubstr) {
+		if strings.Contains(ca, caSubstr) {
 			publicCA, ipCertAllowed = true, ipCert
 			break
 		}
@@ -414,156 +355,108 @@ func (am *ACMEIssuer) PreCheck(ctx context.Context, names []string, interactive 
 	if publicCA {
 		for _, name := range names {
 			if !SubjectQualifiesForPublicCert(name) {
-				return fmt.Errorf("subject '%s' does not qualify for a public certificate", name)
+				return fmt.Errorf("subject %q does not qualify for a public certificate", name)
 			}
 			if !ipCertAllowed && SubjectIsIP(name) {
-				return fmt.Errorf("subject '%s' cannot have public IP certificate from %s (if CA's policy has changed, please notify the developers in an issue)", name, am.CA)
+				return fmt.Errorf("subject %q cannot have public IP certificate from %s", name, ca)
 			}
 		}
 	}
-	return am.setEmail(ctx, interactive)
+	return am.setEmail(ctx, env, interactive)
 }
 
-// Issue implements the Issuer interface. It obtains a certificate for the given csr using
-// the ACME configuration am.
-func (am *ACMEIssuer) Issue(ctx context.Context, csr *x509.CertificateRequest) (*IssuedCertificate, error) {
-	if am.config == nil {
-		panic("missing config pointer (must use NewACMEIssuer)")
+// Issue implements [Issuer].
+func (am *ACMEIssuer) Issue(ctx context.Context, req IssueRequest) (*IssuedCertificate, error) {
+	if req.CSR == nil {
+		if req.PrivateKey == nil || len(req.Identifiers) == 0 {
+			return nil, fmt.Errorf("IssueRequest requires CSR or Identifiers+PrivateKey")
+		}
+		var err error
+		req.CSR, err = GenerateCSR(req.PrivateKey, req.Identifiers)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	var attempts int
-	if attemptsPtr, ok := ctx.Value(AttemptsCtxKey).(*int); ok {
-		attempts = *attemptsPtr
-	}
-	isRetry := attempts > 0
-
-	cert, usedTestCA, err := am.doIssue(ctx, csr, attempts)
+	isRetry := req.Attempt > 0
+	cert, usedTestCA, err := am.doIssue(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 
-	// important to note that usedTestCA is not necessarily the same as isRetry
-	// (usedTestCA can be true if the main CA and the test CA happen to be the same)
-	if isRetry && usedTestCA && am.CA != am.TestCA {
-		// succeeded with testing endpoint, so try again with production endpoint
-		// (only if the production endpoint is different from the testing endpoint)
-		// TODO: This logic is imperfect and could benefit from some refinement.
-		// The two CA endpoints likely have different states, which could cause one
-		// to succeed and the other to fail, even if it's not a validation error.
-		// Two common cases would be:
-		// 1) Rate limiter state. This is more likely to cause prod to fail while
-		// staging succeeds, since prod usually has tighter rate limits. Thus, if
-		// initial attempt failed in prod due to rate limit, first retry (on staging)
-		// might succeed, and then trying prod again right way would probably still
-		// fail; normally this would terminate retries but the right thing to do in
-		// this case is to back off and retry again later. We could refine this logic
-		// to stick with the production endpoint on retries unless the error changes.
-		// 2) Cached authorizations state. If a domain validates successfully with
-		// one endpoint, but then the other endpoint is used, it might fail, e.g. if
-		// DNS was just changed or is still propagating. In this case, the second CA
-		// should continue to be retried with backoff, without switching back to the
-		// other endpoint. This is more likely to happen if a user is testing with
-		// the staging CA as the main CA, then changes their configuration once they
-		// think they are ready for the production endpoint.
-		cert, _, err = am.doIssue(ctx, csr, 0)
+	if isRetry && usedTestCA && am.effectiveCA() != am.effectiveTestCA() {
+		prodReq := req
+		prodReq.Attempt = 0
+		cert, _, err = am.doIssue(ctx, prodReq)
 		if err != nil {
-			// succeeded with test CA but failed just now with the production CA;
-			// either we are observing differing internal states of each CA that will
-			// work out with time, or there is a bug/misconfiguration somewhere
-			// externally; it is hard to tell which! one easy cue is whether the
-			// error is specifically a 429 (Too Many Requests); if so, we should
-			// probably keep retrying
 			var problem acme.Problem
-			if errors.As(err, &problem) {
-				if problem.Status == http.StatusTooManyRequests {
-					// DON'T abort retries; the test CA succeeded (even
-					// if it's cached, it recently succeeded!) so we just
-					// need to keep trying (with backoff) until this CA's
-					// rate limits expire...
-					// TODO: as mentioned in comment above, we would benefit
-					// by pinning the main CA at this point instead of
-					// needlessly retrying with the test CA first each time
-					return nil, err
-				}
+			if errors.As(err, &problem) && problem.Status == http.StatusTooManyRequests {
+				return nil, err
 			}
 			return nil, ErrNoRetry{err}
 		}
 	}
 
-	return cert, err
+	return cert, nil
 }
 
-func (am *ACMEIssuer) doIssue(ctx context.Context, csr *x509.CertificateRequest, attempts int) (*IssuedCertificate, bool, error) {
-	useTestCA := attempts > 0
-	client, err := am.newACMEClientWithAccount(ctx, useTestCA, false)
+func (am *ACMEIssuer) doIssue(ctx context.Context, req IssueRequest) (*IssuedCertificate, bool, error) {
+	logger := am.loggerFor(req.Env)
+	useTestCA := req.Attempt > 0
+	client, err := am.newACMEClientWithAccount(ctx, req.Env, useTestCA, req.Interactive)
 	if err != nil {
 		return nil, false, err
 	}
 	usingTestCA := client.usingTestCA()
 
-	nameSet := namesFromCSR(csr)
-
+	nameSet := namesFromCSR(req.CSR)
 	if !useTestCA {
-		if err := client.throttle(ctx, nameSet); err != nil {
+		if err := client.throttle(ctx, req.Env, nameSet); err != nil {
 			return nil, usingTestCA, err
 		}
 	}
 
-	params, err := acmez.OrderParametersFromCSR(client.account, csr)
+	params, err := acmez.OrderParametersFromCSR(client.account, req.CSR)
 	if err != nil {
-		return nil, false, fmt.Errorf("generating order parameters from CSR: %v", err)
+		return nil, false, fmt.Errorf("generating order parameters from CSR: %w", err)
 	}
-	if am.NotBefore != 0 {
-		params.NotBefore = time.Now().Add(am.NotBefore)
+	if am.Validity.NotBefore != 0 {
+		params.NotBefore = time.Now().Add(am.Validity.NotBefore)
 	}
-	if am.NotAfter != 0 {
-		params.NotAfter = time.Now().Add(am.NotAfter)
+	if am.Validity.NotAfter != 0 {
+		params.NotAfter = time.Now().Add(am.Validity.NotAfter)
 	}
 	params.Profile = am.Profile
 
-	// Notify the ACME server we are replacing a certificate (if the caller says we are),
-	// only if the following conditions are met:
-	// - The caller has set a Replaces value in the context, indicating this is a renewal.
-	// - The predecessor was issued by the same CA. TODO: check the ACME account, not just the CA.
-	// - Not using test CA. This should be obvious, but a test CA should be in a separate
-	// environment from production, and thus not have knowledge of the cert being replaced.
-	// - Not a certain attempt number. We skip setting Replaces once early on in the retries
-	// in case the reason the order is failing is only because there is a state inconsistency
-	// between client and server or some sort of bookkeeping error with regards to the certID
-	// and the server is rejecting the ARI certID. In any case, an invalid certID may cause
-	// orders to fail. So try once without setting it.
-	if !am.config.DisableARI && !usingTestCA && attempts != 2 {
-		if replacing, ok := ctx.Value(ctxKeyARIReplaces).(ariReplacement); ok && replacing.ca == am.CA {
-			params.Replaces = replacing.cert
+	// Send ARI Replaces only when targeting the same CA (and account, when recorded),
+	// not on test CA, and skip once on attempt 2 in case of stale certID state.
+	if !req.Env.DisableARI && !usingTestCA && req.Attempt != 2 && req.Replaces != nil {
+		sameCA := req.ReplacesCA == "" || req.ReplacesCA == am.effectiveCA()
+		sameAcct := req.ReplacesAccount == "" || client.account.Location == "" || req.ReplacesAccount == client.account.Location
+		if sameCA && sameAcct {
+			params.Replaces = req.Replaces
 		}
 	}
 
-	// do this in a loop because there's an error case that may necessitate a retry, but not more than once
 	var certChains []acme.Certificate
 	for range 2 {
-		am.Logger.Info("using ACME account",
-			zap.String("account_id", params.Account.Location),
-			zap.Strings("account_contact", params.Account.Contact))
+		logger.Info("using ACME account",
+			slog.String("account_id", params.Account.Location),
+			slog.Any("account_contact", params.Account.Contact))
 
-		certChains, err = client.acmeClient.ObtainCertificate(ctx, params)
+		certChains, err = client.acmeClient.ObtainCertificate(withACMEAccount(ctx, client.account), params)
 		if err != nil {
 			var prob acme.Problem
 			if errors.As(err, &prob) && prob.Type == acme.ProblemTypeAccountDoesNotExist {
-				am.Logger.Warn("ACME account does not exist on server; attempting to recreate",
-					zap.String("account_id", client.account.Location),
-					zap.Strings("account_contact", client.account.Contact),
-					zap.String("directory", client.acmeClient.Directory),
-					zap.Any("problem", prob))
+				logger.Warn("ACME account does not exist on server; attempting to recreate",
+					slog.String("account_id", client.account.Location),
+					slog.String("directory", client.acmeClient.Directory),
+					slog.Any("problem", prob))
 
-				// Forget stale registration metadata. Externally managed keys
-				// stay with their provider and are reused on registration.
-				err := am.deleteAccountLocally(ctx, client.acmeClient.Directory, client.account)
-				if err != nil {
-					return nil, usingTestCA, fmt.Errorf("%v ACME account no longer exists on CA, but resetting our local copy of the account info failed: %v", nameSet, err)
+				if delErr := am.deleteAccountLocally(ctx, req.Env, client.acmeClient.Directory, client.account); delErr != nil {
+					return nil, usingTestCA, fmt.Errorf("%v ACME account no longer exists on CA, and resetting local copy failed: %w", nameSet, delErr)
 				}
-
-				// recreate account and try again
-				client, err = am.newACMEClientWithAccount(ctx, useTestCA, false)
+				client, err = am.newACMEClientWithAccount(ctx, req.Env, useTestCA, req.Interactive)
 				if err != nil {
 					return nil, false, err
 				}
@@ -575,188 +468,282 @@ func (am *ACMEIssuer) doIssue(ctx context.Context, csr *x509.CertificateRequest,
 		break
 	}
 	if len(certChains) == 0 {
-		return nil, usingTestCA, fmt.Errorf("no certificate chains")
+		return nil, usingTestCA, fmt.Errorf("no certificate chains returned by CA")
 	}
 
-	preferredChain := am.selectPreferredChain(certChains)
+	preferred := am.selectPreferredChain(certChains, logger)
+
+	// Preserve any distinct alternate chains returned alongside the primary
+	// chain if they carry distinct Trust Anchor IDs (e.g., MTC alternates).
+	var alternates []CertificateChain
+	for _, c := range certChains {
+		if c.URL == preferred.URL && string(c.ChainPEM) == string(preferred.ChainPEM) {
+			continue
+		}
+		if len(c.TrustAnchorID) > 0 || len(c.TrustAnchorGroups) > 0 {
+			alternates = append(alternates, CertificateChain{
+				ChainPEM:          c.ChainPEM,
+				URL:               c.URL,
+				TrustAnchorID:     slices.Clone(c.TrustAnchorID),
+				TrustAnchorGroups: cloneByteSlices(c.TrustAnchorGroups),
+			})
+		}
+	}
 
 	ic := &IssuedCertificate{
-		Certificate: preferredChain.ChainPEM,
-		Metadata:    preferredChain,
+		Chain: CertificateChain{
+			ChainPEM:          preferred.ChainPEM,
+			URL:               preferred.URL,
+			TrustAnchorID:     slices.Clone(preferred.TrustAnchorID),
+			TrustAnchorGroups: cloneByteSlices(preferred.TrustAnchorGroups),
+		},
+		Alternates:         alternates,
+		OptionalAlternates: slices.Clone(preferred.OptionalAlternates),
+		Metadata:           preferred,
 	}
 
-	am.Logger.Debug("selected certificate chain", zap.String("url", preferredChain.URL))
+	logger.Debug("selected certificate chain",
+		slog.String("url", preferred.URL),
+		slog.Int("optional_alternates", len(preferred.OptionalAlternates)))
 
 	return ic, usingTestCA, nil
 }
 
-// selectPreferredChain sorts and then filters the certificate chains to find the optimal
-// chain preferred by the client. If there's only one chain, that is returned without any
-// processing. If there are no matches, the first chain is returned.
-func (am *ACMEIssuer) selectPreferredChain(certChains []acme.Certificate) acme.Certificate {
-	hasFilter := am.PreferredChains.Prefer != nil ||
-		len(am.PreferredChains.AnyCommonName) > 0 ||
-		len(am.PreferredChains.RootCommonName) > 0
+func (am *ACMEIssuer) selectPreferredChain(certChains []acme.Certificate, logger *slog.Logger) acme.Certificate {
+	hasFilter := am.Chains.Prefer != nil ||
+		len(am.Chains.AnyCommonName) > 0 ||
+		len(am.Chains.RootCommonName) > 0
 
 	if len(certChains) == 1 {
 		if hasFilter {
-			am.Logger.Debug("there is only one chain offered; selecting it regardless of preferences",
-				zap.String("chain_url", certChains[0].URL))
+			logger.Debug("only one chain offered; selecting it regardless of preferences",
+				slog.String("chain_url", certChains[0].URL))
 		}
 		return certChains[0]
 	}
 
-	if am.PreferredChains.Smallest != nil {
-		if *am.PreferredChains.Smallest {
-			sort.Slice(certChains, func(i, j int) bool {
-				return len(certChains[i].ChainPEM) < len(certChains[j].ChainPEM)
+	chains := slices.Clone(certChains)
+	if am.Chains.Smallest != nil {
+		if *am.Chains.Smallest {
+			sort.Slice(chains, func(i, j int) bool {
+				return len(chains[i].ChainPEM) < len(chains[j].ChainPEM)
 			})
 		} else {
-			sort.Slice(certChains, func(i, j int) bool {
-				return len(certChains[i].ChainPEM) > len(certChains[j].ChainPEM)
+			sort.Slice(chains, func(i, j int) bool {
+				return len(chains[i].ChainPEM) > len(chains[j].ChainPEM)
 			})
 		}
 	}
 
 	if hasFilter {
-		// in order to inspect, we need to decode their PEM contents
-		decodedChains := make([][]*x509.Certificate, len(certChains))
-		for i, chain := range certChains {
+		decodedChains := make([][]*x509.Certificate, len(chains))
+		for i, chain := range chains {
 			certs, err := parseCertsFromPEMBundle(chain.ChainPEM)
 			if err != nil {
-				am.Logger.Error("unable to parse PEM certificate chain",
-					zap.Int("chain", i),
-					zap.Error(err))
+				logger.Error("unable to parse PEM certificate chain", slog.Int("chain", i), slog.Any("error", err))
 				continue
 			}
 			decodedChains[i] = certs
 		}
 
-		if am.PreferredChains.Prefer != nil {
+		if am.Chains.Prefer != nil {
 			for i, chain := range decodedChains {
 				if len(chain) == 0 {
 					continue
 				}
-				if am.PreferredChains.Prefer(chain) {
-					am.Logger.Debug("found preferred certificate chain by custom predicate",
-						zap.Int("chain", i))
-					return certChains[i]
+				if am.Chains.Prefer(chain) {
+					logger.Debug("found preferred certificate chain by custom predicate", slog.Int("chain", i))
+					return chains[i]
 				}
 			}
 		}
 
-		if len(am.PreferredChains.AnyCommonName) > 0 {
-			for _, prefAnyCN := range am.PreferredChains.AnyCommonName {
+		if len(am.Chains.AnyCommonName) > 0 {
+			for _, prefAnyCN := range am.Chains.AnyCommonName {
 				for i, chain := range decodedChains {
 					for _, cert := range chain {
 						if cert.Issuer.CommonName == prefAnyCN {
-							am.Logger.Debug("found preferred certificate chain by issuer common name",
-								zap.String("preference", prefAnyCN),
-								zap.Int("chain", i))
-							return certChains[i]
+							logger.Debug("found preferred certificate chain by issuer CN",
+								slog.String("preference", prefAnyCN),
+								slog.Int("chain", i))
+							return chains[i]
 						}
 					}
 				}
 			}
 		}
 
-		if len(am.PreferredChains.RootCommonName) > 0 {
-			for _, prefRootCN := range am.PreferredChains.RootCommonName {
+		if len(am.Chains.RootCommonName) > 0 {
+			for _, prefRootCN := range am.Chains.RootCommonName {
 				for i, chain := range decodedChains {
 					if len(chain) == 0 {
 						continue
 					}
 					if chain[len(chain)-1].Issuer.CommonName == prefRootCN {
-						am.Logger.Debug("found preferred certificate chain by root common name",
-							zap.String("preference", prefRootCN),
-							zap.Int("chain", i))
-						return certChains[i]
+						logger.Debug("found preferred certificate chain by root CN",
+							slog.String("preference", prefRootCN),
+							slog.Int("chain", i))
+						return chains[i]
 					}
 				}
 			}
 		}
 
-		am.Logger.Warn("did not find chain matching preferences; using first")
+		logger.Warn("did not find chain matching preferences; using first")
 	}
 
-	return certChains[0]
+	return chains[0]
 }
 
-// Revoke implements the Revoker interface. It revokes the given certificate.
-func (am *ACMEIssuer) Revoke(ctx context.Context, cert CertificateResource, reason int) error {
-	client, err := am.newACMEClientWithAccount(ctx, false, false)
+// Revoke implements [Revoker].
+func (am *ACMEIssuer) Revoke(ctx context.Context, env IssuerEnv, cert CertificateResource, reason int) error {
+	client, err := am.newACMEClientWithAccount(ctx, env, false, false)
 	if err != nil {
 		return err
 	}
-
 	certs, err := parseCertsFromPEMBundle(cert.CertificatePEM)
 	if err != nil {
 		return err
 	}
-
 	return client.revoke(ctx, certs[0], reason)
 }
 
-// ChainPreference describes the client's preferred certificate chain,
-// useful if the CA offers alternate chains. The first matching chain
-// will be selected.
-type ChainPreference struct {
-	// Prefer chains with the fewest number of bytes.
-	Smallest *bool
-
-	// Select first chain having a root with one of
-	// these common names.
-	RootCommonName []string
-
-	// Select first chain that has any issuer with one
-	// of these common names.
-	AnyCommonName []string
-
-	// Prefer, if non-nil, selects the first chain for which it returns true
-	// (after applying Smallest sorting, if configured). The slice contains
-	// the leaf certificate at index 0 followed by its issuer chain.
-	// Evaluated before AnyCommonName and RootCommonName.
-	Prefer func(chain []*x509.Certificate) bool `json:"-"`
+// GetRenewalInfo implements [RenewalInfoGetter].
+func (am *ACMEIssuer) GetRenewalInfo(ctx context.Context, env IssuerEnv, cert Certificate) (acme.RenewalInfo, error) {
+	acmeClient, err := am.newBasicACMEClient(env)
+	if err != nil {
+		return acme.RenewalInfo{}, err
+	}
+	return acmeClient.GetRenewalInfo(ctx, cert.Certificate.Leaf)
 }
 
-// DefaultACME specifies default settings to use for ACMEIssuers.
-// Using this value is optional but can be convenient.
-var DefaultACME = ACMEIssuer{
-	CA:        LetsEncryptProductionCA,
-	TestCA:    LetsEncryptStagingCA,
-	Logger:    defaultLogger,
-	HTTPProxy: http.ProxyFromEnvironment,
+// FetchAlternateChain implements [AlternateChainFetcher], downloading a
+// deferred optional alternate chain (such as a landmark-relative MTC) via
+// acmez's GetCertificateChain. Returns *acme.CertificatePendingError verbatim
+// on HTTP 202 so the caller can honor Retry-After.
+func (am *ACMEIssuer) FetchAlternateChain(ctx context.Context, env IssuerEnv, _ Certificate, altURL string) ([]CertificateChain, error) {
+	client, err := am.newACMEClientWithAccount(ctx, env, false, false)
+	if err != nil {
+		return nil, err
+	}
+	certs, err := client.acmeClient.GetCertificateChain(ctx, client.account, altURL)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]CertificateChain, 0, len(certs))
+	for _, c := range certs {
+		out = append(out, CertificateChain{
+			ChainPEM:          c.ChainPEM,
+			URL:               c.URL,
+			TrustAnchorID:     slices.Clone(c.TrustAnchorID),
+			TrustAnchorGroups: cloneByteSlices(c.TrustAnchorGroups),
+			Signatureless:     true,
+		})
+	}
+	return out, nil
 }
 
-// Some well-known CA endpoints available to use. See
-// the documentation for each service; some may require
-// External Account Binding (EAB) and possibly payment.
-// COMPATIBILITY NOTICE: These constants refer to external
-// resources and are thus subject to change or removal
-// without a major version bump.
+// HandleHTTPChallenge implements [HTTPChallengeHandler], solving ACME HTTP-01
+// requests via ChallengeRegistry, distributed Storage, or blind thumbprint
+// fallback when DisableDistributed is set.
+func (am *ACMEIssuer) HandleHTTPChallenge(w http.ResponseWriter, r *http.Request, env IssuerEnv) bool {
+	if am == nil || am.Challenges.DisableHTTP || !LooksLikeHTTPChallenge(r) {
+		return false
+	}
+	logger := am.loggerFor(env)
+	host := hostOnly(r.Host)
+
+	// 1. Check in-process ChallengeRegistry.
+	if env.Challenges != nil {
+		if chal, ok := env.Challenges.Get(host); ok {
+			if solveHTTPChallenge(logger, w, r, chal.Challenge, false) {
+				return true
+			}
+		}
+	}
+
+	// 2. Check distributed storage unless disabled.
+	if !am.Challenges.DisableDistributed && env.Storage != nil {
+		prefix := storageKeyACMECAPrefix(am.IssuerKey())
+		chal, err := LoadChallengeToken(r.Context(), env.Storage, prefix, host)
+		if err == nil {
+			return solveHTTPChallenge(logger, w, r, chal, true)
+		}
+		logFn := logger.Warn
+		switch {
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, errNoACMEChallengeInfo):
+			logFn = logger.Debug
+		case errors.Is(err, context.Canceled) && errors.Is(r.Context().Err(), context.Canceled):
+			logFn = logger.Debug
+		}
+		logFn("looking up info for HTTP challenge",
+			slog.String("uri", r.RequestURI),
+			slog.String("identifier", host),
+			slog.String("remote", r.RemoteAddr),
+			slog.String("user_agent", r.Header.Get("User-Agent")),
+			slog.Any("error", err))
+		return false
+	}
+
+	// 3. Blind HTTP-01 fallback when distributed solvers are disabled.
+	if am.Challenges.DisableDistributed &&
+		strings.HasPrefix(r.URL.Path, acmeHTTPChallengeBasePath) &&
+		strings.Count(r.URL.Path, "/") == 3 &&
+		r.Method == http.MethodGet {
+		token := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		if allBase64URL(token) {
+			if err := am.solveHTTPChallengeBlindly(w, r, env, token); err != nil {
+				logger.Error("solving http-01 challenge blindly",
+					slog.String("identifier", host),
+					slog.Any("error", err))
+			}
+			return true
+		}
+	}
+
+	return false
+}
+
+func (am *ACMEIssuer) solveHTTPChallengeBlindly(w http.ResponseWriter, r *http.Request, env IssuerEnv, token string) error {
+	acct, err := am.getAccountToUse(r.Context(), env, am.effectiveCA())
+	if err != nil {
+		return fmt.Errorf("getting account for blind HTTP-01: %w", err)
+	}
+	thumbprint, err := acct.Thumbprint()
+	if err != nil {
+		return fmt.Errorf("encoding account thumbprint: %w", err)
+	}
+	w.Header().Add("Content-Type", "text/plain")
+	_, _ = w.Write([]byte(token + "." + thumbprint))
+	r.Close = true
+	am.loggerFor(env).Info("served key authentication",
+		slog.String("identifier", hostOnly(r.Host)),
+		slog.String("challenge_type", "http-01"),
+		slog.String("remote", r.RemoteAddr),
+		slog.Bool("distributed", false),
+		slog.Bool("blind", true),
+		slog.String("ca", am.effectiveCA()))
+	return nil
+}
+
+// Well-known ACME CA directory endpoints.
 const (
-	LetsEncryptStagingCA    = "https://acme-staging-v02.api.letsencrypt.org/directory" // https://letsencrypt.org/docs/staging-environment/
-	LetsEncryptProductionCA = "https://acme-v02.api.letsencrypt.org/directory"         // https://letsencrypt.org/getting-started/
-	ZeroSSLProductionCA     = "https://acme.zerossl.com/v2/DV90"                       // https://zerossl.com/documentation/acme/
-	GoogleTrustStagingCA    = "https://dv.acme-v02.test-api.pki.goog/directory"        // https://cloud.google.com/certificate-manager/docs/public-ca-tutorial
-	GoogleTrustProductionCA = "https://dv.acme-v02.api.pki.goog/directory"             // https://cloud.google.com/certificate-manager/docs/public-ca-tutorial
+	LetsEncryptStagingCA    = "https://acme-staging-v02.api.letsencrypt.org/directory"
+	LetsEncryptProductionCA = "https://acme-v02.api.letsencrypt.org/directory"
+	ZeroSSLProductionCA     = "https://acme.zerossl.com/v2/DV90"
+	GoogleTrustStagingCA    = "https://dv.acme-v02.test-api.pki.goog/directory"
+	GoogleTrustProductionCA = "https://dv.acme-v02.api.pki.goog/directory"
 )
 
-// prefixACME is the storage key prefix used for ACME-specific assets.
 const prefixACME = "acme"
 
-type ctxKey string
-
-const ctxKeyARIReplaces = ctxKey("ari_replaces")
-
-type ariReplacement struct {
-	cert *x509.Certificate
-	ca   string
-}
-
-// Interface guards
 var (
-	_ PreChecker = (*ACMEIssuer)(nil)
-	_ Issuer     = (*ACMEIssuer)(nil)
-	_ Revoker    = (*ACMEIssuer)(nil)
+	_ Issuer                   = (*ACMEIssuer)(nil)
+	_ PreChecker               = (*ACMEIssuer)(nil)
+	_ Revoker                  = (*ACMEIssuer)(nil)
+	_ RenewalInfoGetter        = (*ACMEIssuer)(nil)
+	_ AlternateChainFetcher    = (*ACMEIssuer)(nil)
+	_ HTTPChallengeHandler     = (*ACMEIssuer)(nil)
+	_ TLSALPNKeySourceProvider = (*ACMEIssuer)(nil)
+	_ MTCCompanionProvider     = (*ACMEIssuer)(nil)
 )

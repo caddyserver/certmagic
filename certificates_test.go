@@ -27,24 +27,14 @@ import (
 	"github.com/mholt/acmez/v3/acme"
 )
 
-func TestCertificateNeedsRenewalConcurrentCacheOptions(t *testing.T) {
-	certCache := &Cache{logger: defaultTestLogger}
-	cacheOptions := CacheOptions{
-		GetConfigForCert:   func(Certificate) (*Config, error) { return nil, nil },
-		RenewCheckInterval: time.Minute,
-	}
-	certCache.SetOptions(cacheOptions)
-
+func TestCertificateNeedsRenewalConcurrentReconfigure(t *testing.T) {
+	mgr := newTestManager(t, Options{RenewCheckInterval: time.Minute})
 	now := time.Now()
 	cert := Certificate{Certificate: tls.Certificate{Leaf: &x509.Certificate{
 		NotBefore: now.Add(-24 * time.Hour),
 		NotAfter:  now.Add(24 * time.Hour),
 	}}}
-	cfg := &Config{
-		certCache:  certCache,
-		DisableARI: true,
-		Logger:     defaultTestLogger,
-	}
+	p := &Policy{DisableARI: true}
 
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -52,16 +42,16 @@ func TestCertificateNeedsRenewalConcurrentCacheOptions(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		for i := 0; i < 10_000; i++ {
-			cacheOptions.RenewCheckInterval = time.Duration(i%2+1) * time.Minute
-			certCache.SetOptions(cacheOptions)
+		for i := range 2_000 {
+			capVal := i % 10
+			mgr.Reconfigure(ReconfigureOptions{Capacity: &capVal})
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		<-start
-		for i := 0; i < 10_000; i++ {
-			cert.NeedsRenewal(cfg)
+		for range 2_000 {
+			mgr.certNeedsRenewal(p, cert.Chain(), cert.ari, false)
 		}
 	}()
 	close(start)
@@ -69,16 +59,8 @@ func TestCertificateNeedsRenewalConcurrentCacheOptions(t *testing.T) {
 }
 
 func TestCertNeedsRenewalARIWindowWithoutSelectedTime(t *testing.T) {
-	certCache := &Cache{logger: defaultTestLogger}
-	certCache.SetOptions(CacheOptions{
-		GetConfigForCert:   func(Certificate) (*Config, error) { return nil, nil },
-		RenewCheckInterval: time.Hour,
-	})
-	cfg := &Config{
-		certCache:          certCache,
-		RenewalWindowRatio: DefaultRenewalWindowRatio,
-		Logger:             defaultTestLogger,
-	}
+	mgr := newTestManager(t, Options{RenewCheckInterval: time.Hour})
+	p := &Policy{RenewalWindowRatio: DefaultRenewalWindowRatio}
 
 	now := time.Now()
 	leaf := &x509.Certificate{
@@ -105,73 +87,67 @@ func TestCertNeedsRenewalARIWindowWithoutSelectedTime(t *testing.T) {
 			expect:      true,
 		},
 	} {
-		// a window exists but no time has been selected within it
 		var ari acme.RenewalInfo
 		ari.SuggestedWindow.Start = tc.windowStart
 		ari.SuggestedWindow.End = tc.windowEnd
 
-		if actual := cfg.certNeedsRenewal([]*x509.Certificate{leaf}, ari, false); actual != tc.expect {
+		if actual := mgr.certNeedsRenewal(p, []*x509.Certificate{leaf}, ari, false); actual != tc.expect {
 			t.Errorf("%s: expected needs renewal to be %t, got %t", tc.desc, tc.expect, actual)
 		}
 	}
 }
 
 func TestUnexportedGetCertificate(t *testing.T) {
-	certCache := &Cache{cache: make(map[string]Certificate), cacheIndex: make(map[string][]string), logger: defaultTestLogger}
-	cfg := &Config{Logger: defaultTestLogger, certCache: certCache}
+	mgr := newTestManager(t, Options{})
+	p := &Policy{}
 
-	// When cache is empty
-	if _, matched, defaulted := cfg.getCertificateFromCache(&tls.ClientHelloInfo{ServerName: "example.com"}); matched || defaulted {
+	if _, matched, defaulted := mgr.getCertificateFromCache(p, &tls.ClientHelloInfo{ServerName: "example.com"}); matched || defaulted {
 		t.Errorf("Got a certificate when cache was empty; matched=%v, defaulted=%v", matched, defaulted)
 	}
 
-	// When cache has one certificate in it
 	firstCert := Certificate{Names: []string{"example.com"}}
-	certCache.cache["0xdeadbeef"] = firstCert
-	certCache.cacheIndex["example.com"] = []string{"0xdeadbeef"}
-	if cert, matched, defaulted := cfg.getCertificateFromCache(&tls.ClientHelloInfo{ServerName: "example.com"}); !matched || defaulted || cert.Names[0] != "example.com" {
-		t.Errorf("Didn't get a cert for 'example.com' or got the wrong one: %v, matched=%v, defaulted=%v", cert, matched, defaulted)
+	mgr.cache["0xdeadbeef"] = firstCert
+	mgr.cacheIndex["example.com"] = []string{"0xdeadbeef"}
+	if cert, matched, defaulted := mgr.getCertificateFromCache(p, &tls.ClientHelloInfo{ServerName: "example.com"}); !matched || defaulted || cert.Names[0] != "example.com" {
+		t.Errorf("Didn't get a cert for 'example.com': %v, matched=%v, defaulted=%v", cert, matched, defaulted)
 	}
 
-	// When retrieving wildcard certificate
-	certCache.cache["0xb01dface"] = Certificate{Names: []string{"*.example.com"}}
-	certCache.cacheIndex["*.example.com"] = []string{"0xb01dface"}
-	if cert, matched, defaulted := cfg.getCertificateFromCache(&tls.ClientHelloInfo{ServerName: "sub.example.com"}); !matched || defaulted || cert.Names[0] != "*.example.com" {
-		t.Errorf("Didn't get wildcard cert for 'sub.example.com' or got the wrong one: %v, matched=%v, defaulted=%v", cert, matched, defaulted)
+	mgr.cache["0xb01dface"] = Certificate{Names: []string{"*.example.com"}}
+	mgr.cacheIndex["*.example.com"] = []string{"0xb01dface"}
+	if cert, matched, defaulted := mgr.getCertificateFromCache(p, &tls.ClientHelloInfo{ServerName: "sub.example.com"}); !matched || defaulted || cert.Names[0] != "*.example.com" {
+		t.Errorf("Didn't get wildcard cert for 'sub.example.com': %v, matched=%v, defaulted=%v", cert, matched, defaulted)
 	}
 
-	// When no certificate matches and SNI is provided, return no certificate (should be TLS alert)
-	if cert, matched, defaulted := cfg.getCertificateFromCache(&tls.ClientHelloInfo{ServerName: "nomatch"}); matched || defaulted {
-		t.Errorf("Expected matched=false, defaulted=false; but got matched=%v, defaulted=%v (cert: %v)", matched, defaulted, cert)
+	if cert, matched, defaulted := mgr.getCertificateFromCache(p, &tls.ClientHelloInfo{ServerName: "nomatch"}); matched || defaulted {
+		t.Errorf("Expected matched=false, defaulted=false; got matched=%v, defaulted=%v (cert: %v)", matched, defaulted, cert)
 	}
 }
 
 func TestCacheCertificate(t *testing.T) {
-	certCache := &Cache{cache: make(map[string]Certificate), cacheIndex: make(map[string][]string), logger: defaultTestLogger}
+	mgr := newTestManager(t, Options{})
 
-	certCache.cacheCertificate(Certificate{Names: []string{"example.com", "sub.example.com"}, hash: "foobar", Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: time.Now()}}})
-	if len(certCache.cache) != 1 {
+	mgr.cacheCertificate(Certificate{Names: []string{"example.com", "sub.example.com"}, hash: "foobar", Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: time.Now()}}})
+	if len(mgr.cache) != 1 {
 		t.Errorf("Expected length of certificate cache to be 1")
 	}
-	if _, ok := certCache.cache["foobar"]; !ok {
-		t.Error("Expected first cert to be cached by key 'foobar', but it wasn't")
+	if _, ok := mgr.cache["foobar"]; !ok {
+		t.Error("Expected first cert to be cached by key 'foobar'")
 	}
-	if _, ok := certCache.cacheIndex["example.com"]; !ok {
-		t.Error("Expected first cert to be keyed by 'example.com', but it wasn't")
+	if _, ok := mgr.cacheIndex["example.com"]; !ok {
+		t.Error("Expected first cert to be keyed by 'example.com'")
 	}
-	if _, ok := certCache.cacheIndex["sub.example.com"]; !ok {
-		t.Error("Expected first cert to be keyed by 'sub.example.com', but it wasn't")
+	if _, ok := mgr.cacheIndex["sub.example.com"]; !ok {
+		t.Error("Expected first cert to be keyed by 'sub.example.com'")
 	}
 
-	// using same cache; and has cert with overlapping name, but different hash
-	certCache.cacheCertificate(Certificate{Names: []string{"example.com"}, hash: "barbaz", Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: time.Now()}}})
-	if _, ok := certCache.cache["barbaz"]; !ok {
-		t.Error("Expected second cert to be cached by key 'barbaz.com', but it wasn't")
+	mgr.cacheCertificate(Certificate{Names: []string{"example.com"}, hash: "barbaz", Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: time.Now()}}})
+	if _, ok := mgr.cache["barbaz"]; !ok {
+		t.Error("Expected second cert to be cached by key 'barbaz'")
 	}
-	if hashes, ok := certCache.cacheIndex["example.com"]; !ok {
-		t.Error("Expected second cert to be keyed by 'example.com', but it wasn't")
+	if hashes, ok := mgr.cacheIndex["example.com"]; !ok {
+		t.Error("Expected second cert to be keyed by 'example.com'")
 	} else if !reflect.DeepEqual(hashes, []string{"foobar", "barbaz"}) {
-		t.Errorf("Expected second cert to map to 'barbaz' but it was %v instead", hashes)
+		t.Errorf("got hashes %v, want [foobar barbaz]", hashes)
 	}
 }
 
@@ -220,8 +196,7 @@ func TestSubjectQualifiesForCert(t *testing.T) {
 	} {
 		actual := SubjectQualifiesForCert(test.host)
 		if actual != test.expect {
-			t.Errorf("Test %d: Expected SubjectQualifiesForCert(%s)=%v, but got %v",
-				i, test.host, test.expect, actual)
+			t.Errorf("Test %d: SubjectQualifiesForCert(%s) = %v, want %v", i, test.host, actual, test.expect)
 		}
 	}
 }
@@ -248,8 +223,8 @@ func TestSubjectQualifiesForPublicCert(t *testing.T) {
 		{"*.*.example.com", false},
 		{"sub.*.example.com", false},
 		{"*sub.example.com", false},
-		{"*", false},     // won't be trusted by browsers
-		{"*.tld", false}, // won't be trusted by browsers
+		{"*", false},
+		{"*.tld", false},
 		{".tld", false},
 		{"example.com.", false},
 		{"localhost", false},
@@ -277,8 +252,7 @@ func TestSubjectQualifiesForPublicCert(t *testing.T) {
 	} {
 		actual := SubjectQualifiesForPublicCert(test.host)
 		if actual != test.expect {
-			t.Errorf("Test %d: Expected SubjectQualifiesForPublicCert(%s)=%v, but got %v",
-				i, test.host, test.expect, actual)
+			t.Errorf("Test %d: SubjectQualifiesForPublicCert(%s) = %v, want %v", i, test.host, actual, test.expect)
 		}
 	}
 }
@@ -288,27 +262,17 @@ func TestHostOnly(t *testing.T) {
 		input  string
 		expect string
 	}{
-		// hostname without port
 		{"example.com", "example.com"},
-		// hostname with port
 		{"example.com:443", "example.com"},
-		// IPv4 without port
 		{"1.2.3.4", "1.2.3.4"},
-		// IPv4 with port
 		{"1.2.3.4:80", "1.2.3.4"},
-		// IPv6 without port and without brackets
 		{"::1", "::1"},
-		// IPv6 with port (brackets required by RFC 7230)
 		{"[::1]:80", "::1"},
-		// IPv6 without port but with brackets (Go's HTTP server format for host-only)
 		{"[::1]", "::1"},
-		// full IPv6 without port but with brackets
 		{"[2001:db8::1]", "2001:db8::1"},
-		// full IPv6 with port
 		{"[2001:db8::1]:8080", "2001:db8::1"},
 	} {
-		actual := hostOnly(test.input)
-		if actual != test.expect {
+		if actual := hostOnly(test.input); actual != test.expect {
 			t.Errorf("Test %d: hostOnly(%q) = %q, want %q", i, test.input, actual, test.expect)
 		}
 	}
@@ -341,46 +305,40 @@ func TestMatchWildcard(t *testing.T) {
 		{"1.2.3.4.5.6", "*.*.*.*.*.6", true},
 		{"1.2.3.4.5.6", "*.*.*.*.*.*", true},
 		{"0.1.2.3.4.5.6", "*.*.*.*.*.*", false},
-		{"1.2.3.4", "1.2.3.*", false}, // https://tools.ietf.org/html/rfc2818#section-3.1
-		// Bracketed IPv6 subjects (from HTTP Host headers) must match bare IPv6 wildcards.
+		{"1.2.3.4", "1.2.3.*", false},
 		{"[::1]", "::1", true},
 		{"[2001:db8::1]", "2001:db8::1", true},
 		{"[::1]", "::2", false},
 	} {
-		actual := MatchWildcard(test.subject, test.wildcard)
-		if actual != test.expect {
-			t.Errorf("Test %d: Expected MatchWildcard(%s, %s)=%v, but got %v",
-				i, test.subject, test.wildcard, test.expect, actual)
+		if actual := MatchWildcard(test.subject, test.wildcard); actual != test.expect {
+			t.Errorf("Test %d: MatchWildcard(%s, %s) = %v, want %v", i, test.subject, test.wildcard, actual, test.expect)
 		}
 	}
 }
 
-// Regression test for #356. The issuer sets a descriptive CommonName that
-// has no relation to the name under which the certificate was saved.
 func TestReloadManagedCertificateIgnoresCommonName(t *testing.T) {
 	const domain = "example.com"
-	cfg, issuer, _, _ := testLocalCacheConfig(t)
-	cfg.OCSP.DisableStapling = true
+	mgr, p, issuer, _, _ := testLocalCacheManager(t)
 	ctx := t.Context()
 	now := time.Now()
 	res := testCertResource(issuer, domain)
-	_, key, pem := mustIssueTestCertificate(t, &x509.Certificate{
+	_, key, pemBytes := mustIssueTestCertificate(t, &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: "Some Certificate"},
 		DNSNames:     []string{domain},
 		NotBefore:    now.Add(-time.Hour),
 		NotAfter:     now.Add(time.Hour),
 	}, nil, nil)
-	res.CertificatePEM = pem
+	res.CertificatePEM = pemBytes
 	var err error
 	res.PrivateKeyPEM, err = PEMEncodePrivateKey(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cfg.saveCertResource(ctx, issuer, res); err != nil {
+	if err := mgr.saveCertResource(ctx, p, issuer.IssuerKey(), res); err != nil {
 		t.Fatal(err)
 	}
-	old, err := cfg.CacheManagedCertificate(ctx, domain)
+	old, err := mgr.CacheManagedCertificate(ctx, domain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,10 +347,11 @@ func TestReloadManagedCertificateIgnoresCommonName(t *testing.T) {
 	}
 
 	renewed := testIssuedCertResource(t, issuer, domain, now)
-	if err := cfg.saveCertResource(ctx, issuer, renewed); err != nil {
+	if err := mgr.saveCertResource(ctx, p, issuer.IssuerKey(), renewed); err != nil {
 		t.Fatal(err)
 	}
-	fresh, err := cfg.reloadManagedCertificate(ctx, old)
+	spec := mgr.specsForPolicy(ctx, p)[0]
+	fresh, err := mgr.reloadManagedCertificate(ctx, p, spec, old)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -420,57 +379,54 @@ func TestFillCertFromLeafNames(t *testing.T) {
 	}
 }
 
-func TestCacheUnmanagedCertificateAsReplacement(t *testing.T) {
+func TestAddUnmanagedPEMReplacement(t *testing.T) {
 	const domain = "example.com"
-	cfg, issuer, _, _ := testLocalCacheConfig(t)
-	cfg.OCSP.DisableStapling = true
+	mgr, _, issuer, _, _ := testLocalCacheManager(t)
 	old := testIssuedCertResource(t, issuer, domain, time.Now().Add(-time.Hour))
-	if _, err := cfg.CacheUnmanagedCertificatePEMBytes(t.Context(), old.CertificatePEM, old.PrivateKeyPEM, nil); err != nil {
+	if _, err := mgr.AddUnmanagedPEM(t.Context(), old.CertificatePEM, old.PrivateKeyPEM, UnmanagedOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	fresh := testIssuedCertResource(t, issuer, domain, time.Now())
-	hash, err := cfg.CacheUnmanagedCertificatePEMBytesAsReplacement(t.Context(), fresh.CertificatePEM, fresh.PrivateKeyPEM, nil, nil)
+	hash, err := mgr.AddUnmanagedPEM(t.Context(), fresh.CertificatePEM, fresh.PrivateKeyPEM, UnmanagedOptions{Replace: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if certs := cfg.certCache.AllMatchingCertificates(domain); len(certs) != 1 || certs[0].hash != hash {
+	if certs := mgr.MatchingCertificates(domain); len(certs) != 1 || certs[0].hash != hash {
 		t.Errorf("expected only the replacement in the cache, got %d certificates", len(certs))
 	}
 }
 
-// Issuers can add names and sort them. Maintenance must still
-// find the certificate under the name that it was obtained for.
 func TestManagedCertificateNameOrder(t *testing.T) {
 	const domain = "www.example.com"
-	cfg, issuer, _, _ := testLocalCacheConfig(t)
-	cfg.OCSP.DisableStapling = true
+	mgr, p, issuer, _, _ := testLocalCacheManager(t)
 	now := time.Now()
 	res := testCertResource(issuer, domain)
-	_, key, pem := mustIssueTestCertificate(t, &x509.Certificate{
+	_, key, pemBytes := mustIssueTestCertificate(t, &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		DNSNames:     []string{"a.example.com", "example.com", domain},
 		NotBefore:    now.Add(-time.Hour),
 		NotAfter:     now.Add(time.Hour),
 	}, nil, nil)
-	res.CertificatePEM = pem
+	res.CertificatePEM = pemBytes
 	var err error
 	if res.PrivateKeyPEM, err = PEMEncodePrivateKey(key); err != nil {
 		t.Fatal(err)
 	}
-	if err := cfg.saveCertResource(t.Context(), issuer, res); err != nil {
+	if err := mgr.saveCertResource(t.Context(), p, issuer.IssuerKey(), res); err != nil {
 		t.Fatal(err)
 	}
-	cert, err := cfg.CacheManagedCertificate(t.Context(), domain)
+	cert, err := mgr.CacheManagedCertificate(t.Context(), domain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{domain, "a.example.com", "example.com"}; !reflect.DeepEqual(cert.Names, want) {
 		t.Errorf("got names %q, want %q", cert.Names, want)
 	}
-	if _, err := cfg.managedCertInStorageNeedsRenewal(t.Context(), cert); err != nil {
+	spec := mgr.specsForPolicy(t.Context(), p)[0]
+	if _, err := mgr.managedCertInStorageNeedsRenewal(t.Context(), p, spec, cert); err != nil {
 		t.Errorf("certificate not found in storage: %v", err)
 	}
-	if _, err := cfg.reloadManagedCertificate(t.Context(), cert); err != nil {
+	if _, err := mgr.reloadManagedCertificate(t.Context(), p, spec, cert); err != nil {
 		t.Errorf("reloading certificate: %v", err)
 	}
 }

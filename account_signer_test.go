@@ -33,7 +33,6 @@ import (
 	"github.com/mholt/acmez/v3/acme"
 )
 
-// Only expose crypto.Signer, as a hardware-backed account key would.
 type testAccountSigner struct{ crypto.Signer }
 
 func newTestAccountSigner(t *testing.T) *testAccountSigner {
@@ -83,7 +82,6 @@ func TestACMEAccountSigner(t *testing.T) {
 						t.Error(err)
 						return
 					}
-					// Force a re-registration, then stop after observing the new account URL.
 					want, problem := base+"/acct/old", acme.ProblemTypeAccountDoesNotExist
 					if orders.Add(1) > 1 {
 						want, problem = base+"/acct/1", acme.ProblemTypeUnauthorized
@@ -140,46 +138,57 @@ func TestACMEAccountSigner(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
+
 			ctx := t.Context()
 			storage := &FileStorage{Path: t.TempDir()}
-			cfg := &Config{Storage: storage, Logger: defaultTestLogger}
+			env := testEnv(storage)
 			key := newTestAccountSigner(t)
 			hooks := 0
-			template := ACMEIssuer{CA: srv.URL + "/directory", AccountKey: key,
-				NewAccountFunc: func(_ context.Context, _ *ACMEIssuer, acct acme.Account) (acme.Account, error) {
-					hooks++
-					if acct.PrivateKey != key {
-						t.Error("unexpected signer")
-					}
-					acct.Contact = []string{"mailto:test@example.com"}
-					return acct, nil
+			iss := &ACMEIssuer{
+				CA: srv.URL + "/directory",
+				Account: ACMEAccountConfig{
+					Key: key,
+					OnNew: func(_ context.Context, _ *ACMEIssuer, acct acme.Account) (acme.Account, error) {
+						hooks++
+						if acct.PrivateKey != key {
+							t.Error("unexpected signer")
+						}
+						acct.Contact = []string{"mailto:test@example.com"}
+						return acct, nil
+					},
+					ExternalAccount: &acme.EAB{KeyID: "example", MACKey: "dGVzdA"},
 				},
-				ExternalAccount: &acme.EAB{KeyID: "example", MACKey: "dGVzdA"},
 			}
 			if tc.lookupOnly {
-				template.AccountKey = nil
+				iss.Account.Key = nil
 			}
-			iss := NewACMEIssuer(cfg, template)
+
 			var acct acme.Account
 			var err error
 			if tc.stale {
-				if err := iss.saveSignerAccount(ctx, iss.CA, acme.Account{Location: srv.URL + "/acct/old", Status: "valid", PrivateKey: key}); err != nil {
+				if err := iss.saveSignerAccount(ctx, env, iss.CA, acme.Account{Location: srv.URL + "/acct/old", Status: "valid", PrivateKey: key}); err != nil {
 					t.Fatal(err)
 				}
-				csr, err := cfg.generateCSR(newTestAccountSigner(t).Signer, []string{"example.com"}, false)
+				leafKey := newTestAccountSigner(t).Signer
+				csr, err := GenerateCSR(leafKey, []string{"example.com"})
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, _, issueErr := iss.doIssue(ctx, csr, 0)
+				_, _, issueErr := iss.doIssue(ctx, IssueRequest{
+					Identifiers: []string{"example.com"},
+					PrivateKey:  leafKey,
+					CSR:         csr,
+					Env:         env,
+				})
 				if orders.Load() != 2 || issueErr == nil {
 					t.Fatalf("expected two order requests, got %d: %v", orders.Load(), issueErr)
 				}
 			}
 			if tc.lookupOnly {
-				acct, err = iss.GetAccountWithKey(ctx, key)
+				acct, err = iss.GetAccountWithKey(ctx, env, key)
 			} else {
 				var client *acmeClient
-				client, err = iss.newACMEClientWithAccount(ctx, false, false)
+				client, err = iss.newACMEClientWithAccount(ctx, env, false, false)
 				if err == nil {
 					acct = client.account
 				}
@@ -201,11 +210,16 @@ func TestACMEAccountSigner(t *testing.T) {
 			if err != nil || acct.PrivateKey != key || acct.Location != srv.URL+"/acct/1" {
 				t.Fatalf("account location=%q err=%v", acct.Location, err)
 			}
-			// A fresh issuer using the same public key reattaches its own signer.
+
 			next := &testAccountSigner{key.Signer}
-			template.AccountKey = next
-			restarted := NewACMEIssuer(cfg, template)
-			client, err := restarted.newACMEClientWithAccount(ctx, false, false)
+			restarted := &ACMEIssuer{
+				CA: srv.URL + "/directory",
+				Account: ACMEAccountConfig{
+					Key:             next,
+					ExternalAccount: &acme.EAB{KeyID: "example", MACKey: "dGVzdA"},
+				},
+			}
+			client, err := restarted.newACMEClientWithAccount(ctx, env, false, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -242,32 +256,33 @@ func TestACMEAccountSignerIsolation(t *testing.T) {
 	other := newTestAccountSigner(t)
 	const ca = "https://example.com/directory?env=prod"
 	const testCA = "https://example.com/directory?env=test"
-	iss := NewACMEIssuer(&Config{Storage: &FileStorage{Path: t.TempDir()}, Logger: defaultTestLogger}, ACMEIssuer{CA: ca, TestCA: testCA, AccountKey: key})
+	env := testEnv(&FileStorage{Path: t.TempDir()})
+	iss := &ACMEIssuer{CA: ca, TestCA: testCA, Account: ACMEAccountConfig{Key: key}}
 	prod := acme.Account{Location: "https://example.com/account/1", PrivateKey: key, Status: "valid"}
-	if err := iss.saveSignerAccount(ctx, ca, prod); err != nil {
+	if err := iss.saveSignerAccount(ctx, env, ca, prod); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
 		directory string
 		key       crypto.Signer
 	}{{ca, other}, {testCA, key}} {
-		acct, err := iss.loadSignerAccount(ctx, tc.directory, tc.key)
+		acct, err := iss.loadSignerAccount(ctx, env, tc.directory, tc.key)
 		if err != nil || acct.Location != "" || acct.PrivateKey != tc.key {
 			t.Fatalf("unexpected registration %q: %v", acct.Location, err)
 		}
 	}
-	if err := iss.deleteAccountLocally(ctx, ca, prod); err != nil {
+	if err := iss.deleteAccountLocally(ctx, env, ca, prod); err != nil {
 		t.Fatal(err)
 	}
-	acct, err := iss.getAccountToUse(ctx, ca)
+	acct, err := iss.getAccountToUse(ctx, env, ca)
 	if err != nil || acct.Status != "" || acct.PrivateKey != key {
 		t.Fatalf("missing account must retain signer: %v", err)
 	}
-	iss.AccountKeyPEM = "conflict"
-	if _, err := iss.getAccountToUse(ctx, ca); err == nil {
+	iss.Account.KeyPEM = "conflict"
+	if _, err := iss.getAccountToUse(ctx, env, ca); err == nil {
 		t.Error("accepted conflicting key sources")
 	}
-	if _, err := iss.GetAccountWithKey(ctx, nil); err == nil {
+	if _, err := iss.GetAccountWithKey(ctx, env, nil); err == nil {
 		t.Error("accepted nil signer")
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -213,7 +214,12 @@ func (s *FileStorage) obtainLock(ctx context.Context, name string, attempts int)
 			// either have potential to cause infinite loops, as in caddyserver/caddy#4448,
 			// or must give up on perfect mutual exclusivity; however, these cases are rare,
 			// so we prefer the simpler solution that avoids infinite loops)
-			defaultLogger.Sugar().Infof("[%s] Lock for '%s' is stale (created: %s, last update: %s); removing then retrying: %s", s, name, meta.Created, meta.Updated, filename)
+			slog.Default().Info("lock is stale; removing then retrying",
+				slog.String("storage", s.String()),
+				slog.String("lock_name", name),
+				slog.Time("created", meta.Created),
+				slog.Time("updated", meta.Updated),
+				slog.String("filename", filename))
 			if err = os.Remove(filename); err != nil { // hopefully we can replace the lock file quickly!
 				if !errors.Is(err, fs.ErrNotExist) {
 					return false, fmt.Errorf("unable to delete stale lockfile; deadlocked: %w", err)
@@ -338,7 +344,9 @@ func keepLockfileFresh(filename string, created time.Time) {
 		if err := recover(); err != nil {
 			buf := make([]byte, stackTraceBufferSize)
 			buf = buf[:runtime.Stack(buf, false)]
-			defaultLogger.Sugar().Errorf("active locking: %v\n%s", err, buf)
+			slog.Default().Error("panic in active file locking",
+				slog.Any("panic", err),
+				slog.String("stack", string(buf)))
 		}
 	}()
 
@@ -346,7 +354,9 @@ func keepLockfileFresh(filename string, created time.Time) {
 		time.Sleep(lockFreshnessInterval)
 		done, err := updateLockfileFreshness(filename, created)
 		if err != nil {
-			defaultLogger.Sugar().Errorf("Keeping lock file fresh: %v - terminating lock maintenance (lockfile: %s)", err, filename)
+			slog.Default().Error("keeping lock file fresh failed; terminating lock maintenance",
+				slog.String("lockfile", filename),
+				slog.Any("error", err))
 			return
 		}
 		if done {
