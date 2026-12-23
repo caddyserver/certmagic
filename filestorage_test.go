@@ -3,6 +3,7 @@ package certmagic_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -67,4 +68,40 @@ func TestFileStorageWriteLock(t *testing.T) {
 
 	err = s.Unlock(cctx, "foo")
 	testutil.RequireNoError(t, err)
+}
+
+func TestFileStorageNativeLocks(t *testing.T) {
+	ctx := t.Context()
+	a := &certmagic.FileStorage{Path: t.TempDir(), UseNativeLocks: true}
+	b := &certmagic.FileStorage{Path: a.Path, UseNativeLocks: true}
+	const key = "issuance_example.com"
+	if err := a.Lock(ctx, key); err != nil {
+		if errors.Is(err, errors.ErrUnsupported) {
+			t.Skip(err)
+		}
+		t.Fatal(err)
+	}
+	for _, s := range []*certmagic.FileStorage{a, b} {
+		if ok, err := s.TryLock(ctx, key); err != nil || ok {
+			t.Fatalf("contended TryLock = %v, %v", ok, err)
+		}
+	}
+	if err := b.Unlock(ctx, key); err == nil {
+		t.Fatal("another instance released our lock")
+	}
+	check := func(s *certmagic.FileStorage, name string) {
+		t.Helper()
+		if ok, err := s.TryLock(ctx, name); !ok || err != nil {
+			t.Fatalf("TryLock = %v, %v", ok, err)
+		}
+		if err := s.Unlock(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(b, "other")
+	check(&certmagic.FileStorage{Path: t.TempDir(), UseNativeLocks: true}, key)
+	if err := a.Unlock(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	check(b, key)
 }

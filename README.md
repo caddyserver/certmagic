@@ -592,6 +592,25 @@ func TestFileStorage(t *testing.T) {
 
 If you write a Storage implementation, please add it to the [project wiki](https://github.com/caddyserver/certmagic/wiki/Storage-Implementations) so people can find it!
 
+### Native file locks
+
+By default, FileStorage periodically refreshes a timestamp so other processes can recover stale locks. On Linux, macOS, FreeBSD, OpenBSD, NetBSD and DragonFly BSD you can opt into advisory file locks instead.
+
+```go
+certmagic.Default.Storage = &certmagic.FileStorage{
+    Path: "/var/lib/certmagic",
+    UseNativeLocks: true,
+}
+```
+
+These have no timestamp and never become stale. On local filesystems, the kernel releases them when the process exits, even if it crashes. Until then, nobody else can get the lock, even if the process is paused or hangs. With the default locks, others would take over from a paused process after about 10 seconds, and both could write at the same time once it resumes.
+
+Each lock name leaves a small, empty `.flock` file in the locks directory, even if no certificate could be obtained for it, so on-demand TLS should restrict which names are allowed. Removing or replacing these files while clients are active, for example by restoring a backup, can let two processes lock different files for the same name. Run all processes as the same user, since others may not be able to open existing lock files.
+
+**Stop every user of the storage before switching modes.** The two protocols do not coordinate. Keep the default for mixed Windows and Unix deployments. Unsupported platforms return an error when native locking is requested. There is no automatic fallback.
+
+On shared storage, verify that `flock` on one client excludes every other client using the actual mounts and protocols in your deployment. A successful local lock alone cannot establish this. Check recovery after disconnections too. Advisory locks cannot fence a client that has lost its lock or make a multi-file save atomic.
+
 
 ### Externally managed ACME account keys
 
