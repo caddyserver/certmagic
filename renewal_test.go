@@ -179,7 +179,7 @@ func TestRenewManagedCertificateFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "denied":
-				cfg.OnDemand = &OnDemandConfig{DecisionFunc: func(context.Context, string) error { return errors.New("denied") }}
+				cfg.OnDemand = &OnDemandConfig{DecisionPolicy: DecideAfterStorageLoad, DecisionFunc: func(context.Context, string) error { return errors.New("denied") }}
 			}
 			if _, err := cfg.RenewManagedCertificate(t.Context(), name, RenewOptions{RotateKey: true}); err == nil {
 				t.Fatal("expected renewal error")

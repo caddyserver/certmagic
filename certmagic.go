@@ -267,12 +267,17 @@ func ManageAsync(ctx context.Context, domainNames []string) error {
 type OnDemandConfig struct {
 	// If set, this function will be called to determine
 	// whether a certificate can be obtained or renewed
-	// for the given name. If an error is returned, the
+	// for the given name and, depending on DecisionPolicy,
+	// loaded from storage. If an error is returned, the
 	// request will be denied. IDNs will be given as
 	// punycode. To distinguish an explicit policy denial
 	// from a failure to evaluate the policy, return or
 	// wrap ErrCertDenied for the denial.
 	DecisionFunc func(ctx context.Context, name string) error
+
+	// When to call DecisionFunc.
+	// Default: DecideBeforeStorageLoad.
+	DecisionPolicy DecisionPolicy
 
 	// Sources for getting new, unmanaged certificates.
 	// They will be invoked only during TLS handshakes
@@ -368,6 +373,24 @@ type KeyGenerator interface {
 	// public key.
 	GenerateKey() (crypto.PrivateKey, error)
 }
+
+// DecisionPolicy is a type that enumerates when
+// the DecisionFunc of on-demand TLS is called.
+type DecisionPolicy string
+
+const (
+	// DecideBeforeStorageLoad calls DecisionFunc before loading
+	// a certificate from storage, obtaining or renewing it.
+	DecideBeforeStorageLoad DecisionPolicy = "before_storage_load"
+
+	// DecideAfterStorageLoad calls DecisionFunc only if storage
+	// doesn't have a certificate that can be used as it is, so
+	// before obtaining or renewing one. Existing certificates,
+	// including wildcards, are served even if DecisionFunc would
+	// deny them, and storage has to handle lookups for arbitrary
+	// server names.
+	DecideAfterStorageLoad DecisionPolicy = "after_storage_load"
+)
 
 // IssuerPolicy is a type that enumerates how to
 // choose which issuer to use. EXPERIMENTAL and
