@@ -155,6 +155,10 @@ func TestOnDemandLoadBeforeDecisionRenewalDenied(t *testing.T) {
 			if !errors.Is(err, denied) || !cert.Empty() {
 				t.Fatalf("handshake %d: expected revoked certificate to be refused, got %v", i, err)
 			}
+			// same if another handshake was expected to have replaced it
+			if cert, err := cfg.getCertAfterWaiting(t.Context(), defaultTestLogger, hello); !errors.Is(err, denied) || !cert.Empty() {
+				t.Fatalf("handshake %d: got revoked certificate after waiting (error: %v)", i, err)
+			}
 			if n := len(cfg.certCache.AllMatchingCertificates(name)); n != 0 {
 				t.Fatalf("handshake %d: %d revoked certificates left in the cache", i, n)
 			}

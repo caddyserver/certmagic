@@ -608,7 +608,11 @@ func (cfg *Config) getCertAfterWaiting(ctx context.Context, logger *zap.Logger, 
 	if cert, matched, _ := cfg.getCertificateFromCache(hello); matched {
 		return cert, nil
 	}
-	return cfg.loadCertFromStorage(ctx, logger, hello)
+	cert, err := cfg.loadCertFromStorage(ctx, logger, hello)
+	if err != nil {
+		return Certificate{}, err // it may return one that must not be used
+	}
+	return cert, nil
 }
 
 // obtainOnDemandCertificate obtains a certificate for hello.
