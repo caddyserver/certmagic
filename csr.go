@@ -15,10 +15,13 @@
 package certmagic
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
+	"slices"
 )
 
 // CSRCustomizer is an optional interface for issuers that need to change
@@ -26,8 +29,9 @@ import (
 // It's called before Issue, both for initial issuance and renewals.
 //
 // CertMagic signs the request after that. It already has the managed name as
-// SAN, which must be kept, because the certificate is rejected otherwise. An
-// error skips this issuer and allows fallback.
+// SAN, and the Must-Staple extension if enabled, which must both be kept as
+// they are, without adding other names. An error skips this issuer and allows
+// fallback.
 //
 // ACME CAs usually treat the subject's CommonName as another requested name,
 // so with those it must be empty or the managed name.
@@ -56,5 +60,18 @@ func (cfg *Config) csrForIssuer(ctx context.Context, issuer Issuer, name string,
 	if err := customizer.CustomizeCSR(ctx, template); err != nil {
 		return nil, fmt.Errorf("customizing CSR for %s: %w", issuer.IssuerKey(), err)
 	}
-	return signCSR(template, key)
+	customized, err := signCSR(template, key)
+	if err != nil {
+		return nil, err
+	}
+	// Our own extensions are the managed name and Must-Staple, if enabled.
+	// Check this before the CA issues a certificate that we can't use.
+	for _, ours := range original.Extensions {
+		if !slices.ContainsFunc(customized.Extensions, func(ext pkix.Extension) bool {
+			return ext.Id.Equal(ours.Id) && bytes.Equal(ext.Value, ours.Value)
+		}) {
+			return nil, fmt.Errorf("customized CSR for %s changed or removed extension %s", issuer.IssuerKey(), ours.Id)
+		}
+	}
+	return customized, nil
 }

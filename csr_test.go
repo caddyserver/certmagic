@@ -201,16 +201,34 @@ func TestCSRCustomizerFallback(t *testing.T) {
 	}
 }
 
-// The certificate must still be for the managed name.
-func TestCSRCustomizerChangesName(t *testing.T) {
-	const name = "example.com"
-	iss := &customCSRIssuer{csrTestIssuer: &csrTestIssuer{id: "custom"}, customize: func(csr *x509.CertificateRequest) error {
-		csr.DNSNames = []string{"other.example.com"}
-		return nil
-	}}
-	cfg := newWithCache(new(Cache), Config{Storage: &FileStorage{Path: t.TempDir()}, Issuers: []Issuer{iss}, Logger: defaultTestLogger})
-	if err := cfg.ObtainCertSync(t.Context(), name); err == nil || cfg.storageHasCertResourcesAnyIssuer(t.Context(), name) {
-		t.Errorf("certificate for a different name was accepted (error: %v)", err)
+// Issuers must not change what CertMagic sets, and
+// the CA must not even get to see such a request.
+func TestCSRCustomizerKeepsOwnSettings(t *testing.T) {
+	custom := pkix.Extension{Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Value: []byte{5, 0}}
+	for _, tc := range []struct {
+		name      string
+		customize func(*x509.CertificateRequest)
+	}{
+		{"change name", func(csr *x509.CertificateRequest) { csr.DNSNames = []string{"other.example.com"} }},
+		{"add name", func(csr *x509.CertificateRequest) { csr.DNSNames = append(csr.DNSNames, "other.example.com") }},
+		{"override SAN extension", func(csr *x509.CertificateRequest) {
+			csr.ExtraExtensions = append(csr.ExtraExtensions, pkix.Extension{Id: asn1.ObjectIdentifier{2, 5, 29, 17}, Value: []byte{0x30, 0}})
+		}},
+		{"remove Must-Staple", func(csr *x509.CertificateRequest) { csr.ExtraExtensions = []pkix.Extension{custom} }},
+		{"duplicate Must-Staple", func(csr *x509.CertificateRequest) {
+			csr.ExtraExtensions = append(csr.ExtraExtensions, mustStapleExtension)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			iss := &customCSRIssuer{csrTestIssuer: &csrTestIssuer{id: "custom"}, customize: func(csr *x509.CertificateRequest) error {
+				tc.customize(csr)
+				return nil
+			}}
+			cfg := newWithCache(new(Cache), Config{Storage: &FileStorage{Path: t.TempDir()}, Issuers: []Issuer{iss}, MustStaple: true, Logger: defaultTestLogger})
+			if err := cfg.ObtainCertSync(t.Context(), "example.com"); err == nil || len(iss.requests) != 0 {
+				t.Errorf("expected rejection before issuance, got %d requests (error: %v)", len(iss.requests), err)
+			}
+		})
 	}
 }
 

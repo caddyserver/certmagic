@@ -422,7 +422,7 @@ func (iss *PrivateIssuer) CustomizeCSR(ctx context.Context, csr *x509.Certificat
 }
 ```
 
-CertMagic calls this method after the issuer's precheck on both issuance and renewal, including background renewals, and then signs the request. It already has the managed name as SAN, which must be kept, since certificates for other names are rejected. Append to `ExtraExtensions` to add extensions, because it may already have the one for Must-Staple. Other issuers receive their own requests without these customizations.
+CertMagic calls this method after the issuer's precheck on both issuance and renewal, including background renewals, and then signs the request. It already has the managed name as SAN, and the Must-Staple extension if enabled. Both must be kept as they are, without adding other names, otherwise this issuer is skipped. Append to `ExtraExtensions` to add extensions, instead of replacing it. Other issuers receive their own requests without these customizations.
 
 
 ### Wildcard certificates
