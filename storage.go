@@ -322,12 +322,13 @@ func (keys KeyBuilder) Safe(str string) string {
 		"+", "_plus_",
 		"*", "wildcard_",
 		":", "-",
-		"..", "", // prevent directory traversal (regex allows single dots)
 	)
 	str = repl.Replace(str)
 
-	// finally remove all non-word characters
-	return safeKeyRE.ReplaceAllLiteralString(str, "")
+	// remove non-word characters before stripping "..", otherwise removed
+	// characters between dots can coalesce into ".."
+	str = safeKeyRE.ReplaceAllLiteralString(str, "")
+	return strings.ReplaceAll(str, "..", "")
 }
 
 // CleanUpOwnLocks immediately cleans up all
