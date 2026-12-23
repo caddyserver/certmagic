@@ -74,15 +74,15 @@ func (iss *csrTestIssuer) Issue(_ context.Context, csr *x509.CertificateRequest)
 
 type customCSRIssuer struct {
 	*csrTestIssuer
-	options                   CSRConfig
-	precheckErr, customizeErr error
-	names                     []string
+	customize   func(*x509.CertificateRequest) error
+	precheckErr error
+	customized  int
 }
 
 func (iss *customCSRIssuer) PreCheck(context.Context, []string, bool) error { return iss.precheckErr }
-func (iss *customCSRIssuer) CustomizeCSR(_ context.Context, name string) (CSRConfig, error) {
-	iss.names = append(iss.names, name)
-	return iss.options, iss.customizeErr
+func (iss *customCSRIssuer) CustomizeCSR(_ context.Context, csr *x509.CertificateRequest) error {
+	iss.customized++
+	return iss.customize(csr)
 }
 
 func TestCSRCustomizer(t *testing.T) {
@@ -90,9 +90,13 @@ func TestCSRCustomizer(t *testing.T) {
 	ext := pkix.Extension{Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Value: []byte{5, 0}, Critical: true}
 	issuer := &customCSRIssuer{
 		csrTestIssuer: &csrTestIssuer{id: "custom"},
-		options: CSRConfig{
-			Subject:         pkix.Name{CommonName: "Backend Client", OrganizationalUnit: []string{"Operations"}},
-			ExtraExtensions: []pkix.Extension{ext},
+		customize: func(csr *x509.CertificateRequest) error {
+			if !slices.Equal(csr.EmailAddresses, []string{name}) {
+				t.Errorf("request to customize has SANs %v, want %s", csr.EmailAddresses, name)
+			}
+			csr.Subject = pkix.Name{CommonName: "Backend Client", OrganizationalUnit: []string{"Operations"}}
+			csr.ExtraExtensions = append(csr.ExtraExtensions, ext)
+			return nil
 		},
 	}
 	base, _, _, _ := testLocalCacheConfig(t)
@@ -120,8 +124,8 @@ func TestCSRCustomizer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(issuer.requests) != i+1 || len(issuer.names) != i+1 || issuer.names[i] != name {
-			t.Fatalf("unexpected issuer calls: %v", issuer.names)
+		if len(issuer.requests) != i+1 || issuer.customized != i+1 {
+			t.Fatalf("customized %d and issued %d times, want %d", issuer.customized, len(issuer.requests), i+1)
 		}
 		req := issuer.requests[i]
 		if !bytes.Equal(eventCSR, req.Raw) {
@@ -170,12 +174,12 @@ func TestCSRCustomizerFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := &customCSRIssuer{
 				csrTestIssuer: &csrTestIssuer{id: "bad", fail: true},
-				options: CSRConfig{
-					Subject:         pkix.Name{CommonName: "Private issuer"},
-					ExtraExtensions: []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Value: []byte{5, 0}}},
+				customize: func(csr *x509.CertificateRequest) error {
+					csr.Subject.CommonName = "Private issuer"
+					csr.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Value: []byte{5, 0}}}
+					return tc.customizeErr
 				},
-				precheckErr:  tc.precheckErr,
-				customizeErr: tc.customizeErr,
+				precheckErr: tc.precheckErr,
 			}
 			good := &csrTestIssuer{id: "good"}
 			cfg := newWithCache(new(Cache), Config{Storage: &FileStorage{Path: t.TempDir()}, Issuers: []Issuer{bad, good}, Logger: defaultTestLogger})
@@ -185,8 +189,8 @@ func TestCSRCustomizerFallback(t *testing.T) {
 			if err := cfg.RenewCertSync(t.Context(), name, true); err != nil {
 				t.Fatal(err)
 			}
-			if len(bad.names) != 2*tc.wantCustom || len(bad.requests) != 2*tc.wantIssue || len(good.requests) != 2 {
-				t.Fatalf("customized %d, attempted %d, fallback %d", len(bad.names), len(bad.requests), len(good.requests))
+			if bad.customized != 2*tc.wantCustom || len(bad.requests) != 2*tc.wantIssue || len(good.requests) != 2 {
+				t.Fatalf("customized %d, attempted %d, fallback %d", bad.customized, len(bad.requests), len(good.requests))
 			}
 			for _, req := range good.requests {
 				if req.Subject.CommonName != "" || !slices.Equal(req.DNSNames, []string{name}) || len(req.Extensions) != 1 {
@@ -197,21 +201,16 @@ func TestCSRCustomizerFallback(t *testing.T) {
 	}
 }
 
-func TestCSRCustomizerRejectsConflicts(t *testing.T) {
-	san := pkix.Extension{Id: asn1.ObjectIdentifier{2, 5, 29, 17}, Value: []byte{0x30, 0}}
-	custom := pkix.Extension{Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Value: []byte{5, 0}}
-	for label, exts := range map[string][]pkix.Extension{
-		"SAN":        {san},
-		"MustStaple": {mustStapleExtension},
-		"duplicate":  {custom, custom},
-	} {
-		t.Run(label, func(t *testing.T) {
-			iss := &customCSRIssuer{csrTestIssuer: &csrTestIssuer{id: "bad"}, options: CSRConfig{ExtraExtensions: exts}}
-			cfg := newWithCache(new(Cache), Config{Storage: &FileStorage{Path: t.TempDir()}, Issuers: []Issuer{iss}, MustStaple: true, Logger: defaultTestLogger})
-			if err := cfg.ObtainCertSync(t.Context(), "example.com"); err == nil || len(iss.requests) != 0 {
-				t.Fatalf("expected rejection before issuance, got %v", err)
-			}
-		})
+// The certificate must still be for the managed name.
+func TestCSRCustomizerChangesName(t *testing.T) {
+	const name = "example.com"
+	iss := &customCSRIssuer{csrTestIssuer: &csrTestIssuer{id: "custom"}, customize: func(csr *x509.CertificateRequest) error {
+		csr.DNSNames = []string{"other.example.com"}
+		return nil
+	}}
+	cfg := newWithCache(new(Cache), Config{Storage: &FileStorage{Path: t.TempDir()}, Issuers: []Issuer{iss}, Logger: defaultTestLogger})
+	if err := cfg.ObtainCertSync(t.Context(), name); err == nil || cfg.storageHasCertResourcesAnyIssuer(t.Context(), name) {
+		t.Errorf("certificate for a different name was accepted (error: %v)", err)
 	}
 }
 

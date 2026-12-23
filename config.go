@@ -1248,6 +1248,14 @@ func validateIssuedCertificate(issued *IssuedCertificate, keyPEM []byte, csr *x5
 
 // generateCSR generates a CSR for the given SANs. If useCN is true, CommonName will get the first SAN (TODO: this is only a temporary hack for ZeroSSL API support).
 func (cfg *Config) generateCSR(privateKey crypto.PrivateKey, sans []string, useCN bool) (*x509.CertificateRequest, error) {
+	csrTemplate, err := cfg.csrTemplate(sans, useCN)
+	if err != nil {
+		return nil, err
+	}
+	return signCSR(csrTemplate, privateKey)
+}
+
+func (cfg *Config) csrTemplate(sans []string, useCN bool) (*x509.CertificateRequest, error) {
 	csrTemplate := new(x509.CertificateRequest)
 
 	for _, name := range sans {
@@ -1288,7 +1296,7 @@ func (cfg *Config) generateCSR(privateKey crypto.PrivateKey, sans []string, useC
 		zap.Int("extra_extensions", len(csrTemplate.ExtraExtensions)),
 	)
 
-	return signCSR(csrTemplate, privateKey)
+	return csrTemplate, nil
 }
 
 func signCSR(csrTemplate *x509.CertificateRequest, privateKey crypto.PrivateKey) (*x509.CertificateRequest, error) {

@@ -416,16 +416,13 @@ CertMagic checks the schedule during regular maintenance or, for on-demand certi
 An issuer can implement `certmagic.CSRCustomizer` to request additional subject fields or extensions. For example, a private CA might require an organizational unit on a client certificate.
 
 ```go
-func (iss *PrivateIssuer) CustomizeCSR(ctx context.Context, name string) (certmagic.CSRConfig, error) {
-	return certmagic.CSRConfig{
-		Subject: pkix.Name{
-			OrganizationalUnit: []string{"Operations"},
-		},
-	}, nil
+func (iss *PrivateIssuer) CustomizeCSR(ctx context.Context, csr *x509.CertificateRequest) error {
+	csr.Subject.OrganizationalUnit = []string{"Operations"}
+	return nil
 }
 ```
 
-CertMagic calls this method after the issuer's precheck on both issuance and renewal, including background renewals. The issuer receives a signed CSR with the original managed SAN. Use `ExtraExtensions` for additional extension OIDs. Duplicate OIDs, including attempts to replace the SAN or a configured Must-Staple extension, cause that issuer attempt to fail. Other issuers receive their own requests without these customizations.
+CertMagic calls this method after the issuer's precheck on both issuance and renewal, including background renewals, and then signs the request. It already has the managed name as SAN, which must be kept, since certificates for other names are rejected. Append to `ExtraExtensions` to add extensions, because it may already have the one for Must-Staple. Other issuers receive their own requests without these customizations.
 
 
 ### Wildcard certificates
