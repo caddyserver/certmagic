@@ -15,6 +15,7 @@
 package certmagic
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -227,6 +228,13 @@ func storeTx(ctx context.Context, s Storage, all []keyValue) error {
 		// A backend can return an error after committing the failed write.
 		for j := i; j >= 0; j-- {
 			key := all[j].key
+			// Only undo our own write, which may be incomplete. If our lock
+			// expired while storage was stalled, another instance may have
+			// saved a newer set already, and mixing in ours would break it.
+			current, loadErr := s.Load(restoreCtx, key)
+			if errors.Is(loadErr, fs.ErrNotExist) || (loadErr == nil && !bytes.HasPrefix(all[j].value, current)) {
+				continue
+			}
 			var restoreErr error
 			if value, existed := previous[key]; existed {
 				restoreErr = s.Store(restoreCtx, key, value)

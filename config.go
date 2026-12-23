@@ -516,10 +516,10 @@ func (cfg *Config) manageOne(ctx context.Context, domainName string, async bool)
 	// first try loading existing certificate from storage
 	cert, err := cfg.CacheManagedCertificate(ctx, domainName)
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
+		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errUnusableCert) {
 			return fmt.Errorf("%s: caching certificate: %v", domainName, err)
 		}
-		// if we don't have one in storage, obtain one
+		// if we don't have a usable one in storage, obtain one
 		obtain := func() error {
 			var err error
 			if async {
@@ -632,7 +632,8 @@ func (cfg *Config) renewLockLease(ctx context.Context, storage Storage, lockKey 
 // name using cfg in the foreground; i.e. interactively and without retries.
 // It stows the renewed certificate and its assets in storage if successful.
 // It DOES NOT load the certificate into the in-memory cache. This method
-// is a no-op if storage already has a certificate for name.
+// is a no-op if storage already has a certificate for name, unless its
+// private key belongs to a different one.
 func (cfg *Config) ObtainCertSync(ctx context.Context, name string) error {
 	return cfg.obtainCert(ctx, name, true)
 }
@@ -653,7 +654,7 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 	name = cfg.transformSubject(ctx, log, name)
 
 	// if storage has all resources for this certificate, obtain is a no-op
-	if cfg.storageHasCertResourcesAnyIssuer(ctx, name) {
+	if cfg.storageHasMatchingCertResources(ctx, name) {
 		return nil
 	}
 
@@ -701,7 +702,7 @@ func (cfg *Config) obtainCertWithLock(ctx context.Context, log *zap.Logger, name
 		}
 
 		// check if obtain is still needed -- might have been obtained during lock
-		if cfg.storageHasCertResourcesAnyIssuer(ctx, name) {
+		if cfg.storageHasMatchingCertResources(ctx, name) {
 			log.Info("certificate already exists in storage", zap.String("identifier", name))
 			return nil
 		}
@@ -908,6 +909,23 @@ func (cfg *Config) storageHasCertResourcesAnyIssuer(ctx context.Context, name st
 		}
 	}
 	return false
+}
+
+// storageHasMatchingCertResources is like storageHasCertResourcesAnyIssuer, but
+// returns false if the certificate that would be loaded doesn't match its private
+// key. That happens if the process is killed while saving them, and would never be
+// fixed if it was considered to exist. Another instance may also be saving them right
+// now, so only rely on the result being false while holding the issuance lock.
+func (cfg *Config) storageHasMatchingCertResources(ctx context.Context, name string) bool {
+	if !cfg.storageHasCertResourcesAnyIssuer(ctx, name) {
+		return false
+	}
+	certRes, err := cfg.loadCertResourceAnyIssuer(ctx, name, cfg.groundTruthStorage())
+	if err != nil {
+		return true // can't tell, so don't bother the CA
+	}
+	_, err = tls.X509KeyPair(certRes.CertificatePEM, certRes.PrivateKeyPEM)
+	return err == nil
 }
 
 // RenewCertSync renews the certificate for name using cfg in the foreground;
