@@ -232,3 +232,55 @@ func (s restoreFailer) Store(ctx context.Context, key string, value []byte) erro
 	}
 	return s.Storage.Store(ctx, key, value)
 }
+
+// hookedStorage calls beforeStore before storing any
+// value, which isn't stored if that returns an error.
+type hookedStorage struct {
+	Storage
+	beforeStore func(key, value string) error
+}
+
+func (s hookedStorage) Store(ctx context.Context, key string, value []byte) error {
+	if err := s.beforeStore(key, string(value)); err != nil {
+		return err
+	}
+	return s.Storage.Store(ctx, key, value)
+}
+
+// If storage stalls for so long that our lock expires, another instance
+// may have saved a newer set by the time that our write fails.
+func TestStoreTxRollbackKeepsPeerValues(t *testing.T) {
+	keys := []string{"site.key", "site.crt", "site.json"}
+	for _, failKey := range keys {
+		t.Run(failKey, func(t *testing.T) {
+			ctx := t.Context()
+			base := &FileStorage{Path: t.TempDir()}
+			set := func(value string) (all []keyValue) {
+				for _, key := range keys {
+					all = append(all, keyValue{key, []byte(value)})
+				}
+				return all
+			}
+			if err := storeTx(ctx, base, set("old")); err != nil {
+				t.Fatal(err)
+			}
+			storage := hookedStorage{base, func(key, value string) error {
+				if key != failKey || value != "ours" {
+					return nil
+				}
+				if err := storeTx(ctx, base, set("theirs")); err != nil {
+					t.Error(err)
+				}
+				return errors.New("timeout")
+			}}
+			if err := storeTx(ctx, storage, set("ours")); err == nil {
+				t.Fatal("expected an error")
+			}
+			for _, key := range keys {
+				if got, err := base.Load(ctx, key); err != nil || string(got) != "theirs" {
+					t.Errorf("%s: got %q (error: %v), want the value from the other instance", key, got, err)
+				}
+			}
+		})
+	}
+}

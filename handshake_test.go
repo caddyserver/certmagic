@@ -707,3 +707,73 @@ func TestWaitForManagedLoadCanceled(t *testing.T) {
 		}
 	})
 }
+
+// blockingIssuer waits for release before issuing a certificate.
+type blockingIssuer struct {
+	handshakeTestIssuer
+	release chan struct{}
+}
+
+func (i *blockingIssuer) Issue(ctx context.Context, csr *x509.CertificateRequest) (*IssuedCertificate, error) {
+	<-i.release
+	return i.handshakeTestIssuer.Issue(ctx, csr)
+}
+
+// A wildcard certificate can expire while one for the exact name is still being
+// obtained in the background. The next handshake must wait only for the latter.
+func TestGetCertDuringHandshakeWildcardExpiresDuringIssuance(t *testing.T) {
+	const wildcardName, serverName = "*.example.com", "expiring.example.com"
+	synctest.Test(t, func(t *testing.T) {
+		// let FileStorage lock refreshers exit before leaving virtual time
+		defer time.Sleep(2 * lockFreshnessInterval)
+		issuer := &blockingIssuer{handshakeTestIssuer{t: t}, make(chan struct{})}
+		cfg := newWithCache(&Cache{
+			cache: make(map[string]Certificate), cacheIndex: make(map[string][]string), logger: defaultTestLogger,
+		}, Config{
+			Issuers: []Issuer{issuer}, Storage: &FileStorage{Path: t.TempDir()}, Logger: defaultTestLogger,
+			OnDemand: &OnDemandConfig{}, OCSP: OCSPConfig{DisableStapling: true},
+		})
+		cfg.certCache.options.GetConfigForCert = func(Certificate) (*Config, error) { return cfg, nil }
+		saveTestCertResource(t, cfg, issuer, wildcardName, time.Now().Add(-90*24*time.Hour+time.Minute))
+		if _, err := cfg.CacheManagedCertificate(t.Context(), wildcardName); err != nil {
+			t.Fatal(err)
+		}
+		hello := &tls.ClientHelloInfo{ServerName: serverName, Conn: testConn{}}
+		if cert, err := cfg.getCertDuringHandshake(t.Context(), hello, true); err != nil || cert.Names[0] != wildcardName {
+			t.Fatalf("before expiration: got %v (error: %v)", cert.Names, err)
+		}
+		time.Sleep(2 * time.Minute)
+
+		time.AfterFunc(time.Second, func() { close(issuer.release) })
+		start := time.Now()
+		cert, err := cfg.getCertDuringHandshake(t.Context(), hello, true)
+		if err != nil || cert.Names[0] != serverName {
+			t.Errorf("after expiration: got %v (error: %v)", cert.Names, err)
+		}
+		if waited := time.Since(start); waited > 30*time.Second {
+			t.Errorf("handshake waited %v for a certificate that took a second", waited)
+		}
+		synctest.Wait()
+	})
+}
+
+// With a cache that is almost full, certificates are looked up in storage
+// too. If there's none, the result must be the same as otherwise.
+func TestGetCertificateNotInStorageWithFullCache(t *testing.T) {
+	const name = "example.com"
+	cfg, issuer, _, _ := testLocalCacheConfig(t)
+	cfg.OCSP.DisableStapling = true
+	cfg.certCache.options.Capacity = 1
+	saveTestCertResource(t, cfg, issuer, name, time.Now())
+	if _, err := cfg.CacheManagedCertificate(t.Context(), name); err != nil {
+		t.Fatal(err)
+	}
+	hello := &tls.ClientHelloInfo{ServerName: "missing.example.net", Conn: testConn{}}
+	if _, err := cfg.GetCertificateWithContext(t.Context(), hello); !errors.Is(err, ErrCertNotAvailable) {
+		t.Errorf("got error %v, want %v", err, ErrCertNotAvailable)
+	}
+	cfg.FallbackServerName = name
+	if cert, err := cfg.GetCertificateWithContext(t.Context(), hello); err != nil || cert.Leaf == nil || cert.Leaf.VerifyHostname(name) != nil {
+		t.Errorf("fallback certificate not used (error: %v)", err)
+	}
+}

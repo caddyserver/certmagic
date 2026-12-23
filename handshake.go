@@ -97,14 +97,14 @@ func (cfg *Config) GetCertificateWithContext(ctx context.Context, clientHello *t
 		challengeCert, distributed, err := cfg.getTLSALPNChallengeCert(clientHello)
 		if err != nil {
 			cfg.Logger.Error("tls-alpn challenge",
-				zap.String("remote_addr", clientHello.Conn.RemoteAddr().String()),
+				zap.String("remote", clientHello.Conn.RemoteAddr().String()),
 				zap.String("server_name", clientHello.ServerName),
 				zap.Error(err))
 			return nil, err
 		}
 		cfg.Logger.Info("served key authentication certificate",
 			zap.String("server_name", clientHello.ServerName),
-			zap.String("challenge", "tls-alpn-01"),
+			zap.String("challenge_type", "tls-alpn-01"),
 			zap.String("remote", clientHello.Conn.RemoteAddr().String()),
 			zap.Bool("distributed", distributed))
 		return challengeCert, nil
@@ -425,7 +425,6 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 			// By this point, we need to ask the CA for a certificate
 			return cfg.obtainOnDemandCertificate(ctx, hello)
 		}
-		return loadedCert, nil
 	}
 
 	// Fall back to another certificate if there is one (either DefaultServerName or FallbackServerName)
@@ -528,7 +527,7 @@ func (cfg *Config) optionalMaintenance(ctx context.Context, log *zap.Logger, cer
 
 	log.Error("renewing certificate on-demand failed",
 		zap.Strings("subjects", cert.Names),
-		zap.Time("not_after", expiresAt(cert.Leaf)),
+		zap.Time("expiration", expiresAt(cert.Leaf)),
 		zap.Error(err))
 
 	if cert.Expired() {
@@ -565,6 +564,17 @@ func (cfg *Config) checkIfCertShouldBeObtained(ctx context.Context, name string,
 	return nil
 }
 
+// getCertAfterWaiting returns the certificate that another goroutine just obtained
+// or renewed. If it's not in the cache, load it here instead of starting over with
+// getCertDuringHandshake: others may be waiting for this goroutine to load that
+// certificate, so it would end up waiting for itself.
+func (cfg *Config) getCertAfterWaiting(ctx context.Context, logger *zap.Logger, hello *tls.ClientHelloInfo) (Certificate, error) {
+	if cert, matched, _ := cfg.getCertificateFromCache(hello); matched {
+		return cert, nil
+	}
+	return cfg.loadCertFromStorage(ctx, logger, hello)
+}
+
 // obtainOnDemandCertificate obtains a certificate for hello.
 // If another goroutine has already started obtaining a cert for
 // hello, it will wait and use what the other goroutine obtained.
@@ -598,9 +608,7 @@ func (cfg *Config) obtainOnDemandCertificate(ctx context.Context, hello *tls.Cli
 			timeout.Stop()
 		}
 
-		// it should now be loaded in the cache, ready to go; if not,
-		// the goroutine in charge of that probably had an error
-		return cfg.getCertDuringHandshake(ctx, hello, false)
+		return cfg.getCertAfterWaiting(ctx, log, hello)
 	}
 
 	// looks like it's up to us to do all the work and obtain the cert.
@@ -675,7 +683,7 @@ func (cfg *Config) handshakeMaintenance(ctx context.Context, hello *tls.ClientHe
 		logger.Debug("OCSP response needs refreshing",
 			zap.Int("ocsp_status", cert.ocsp.Status),
 			zap.Time("this_update", cert.ocsp.ThisUpdate),
-			zap.Time("next_update", cert.ocsp.NextUpdate))
+			zap.Time("ocsp_next_update", cert.ocsp.NextUpdate))
 
 		err := stapleOCSP(ctx, cfg.OCSP, cfg.cachedStorage(), &cert, nil)
 		if err != nil {
@@ -690,7 +698,7 @@ func (cfg *Config) handshakeMaintenance(ctx context.Context, hello *tls.ClientHe
 			logger.Debug("successfully stapled new OCSP response",
 				zap.Int("ocsp_status", cert.ocsp.Status),
 				zap.Time("this_update", cert.ocsp.ThisUpdate),
-				zap.Time("next_update", cert.ocsp.NextUpdate))
+				zap.Time("ocsp_next_update", cert.ocsp.NextUpdate))
 		}
 
 		// Only update the staple. The certificate may have left the cache during the fetch.
@@ -739,7 +747,7 @@ func (cfg *Config) handshakeMaintenance(ctx context.Context, hello *tls.ClientHe
 			zap.Int("ocsp_status", cert.ocsp.Status),
 			zap.Time("revoked_at", cert.ocsp.RevokedAt),
 			zap.Time("this_update", cert.ocsp.ThisUpdate),
-			zap.Time("next_update", cert.ocsp.NextUpdate))
+			zap.Time("ocsp_next_update", cert.ocsp.NextUpdate))
 		return cfg.renewDynamicCertificate(ctx, hello, cert)
 	}
 
@@ -779,7 +787,7 @@ func (cfg *Config) renewDynamicCertificate(ctx context.Context, hello *tls.Clien
 		// renewing it, so we might as well serve what we have without blocking, UNLESS
 		// we're forcing renewal, in which case the current certificate is not usable
 		if timeLeft > 0 && !revoked {
-			logger.Debug("certificate expires soon but is already being renewed; serving current certificate",
+			logger.Debug("certificate is already being renewed; serving current certificate",
 				zap.Strings("subjects", currentCert.Names),
 				zap.Duration("remaining", timeLeft))
 			return currentCert, nil
@@ -802,9 +810,7 @@ func (cfg *Config) renewDynamicCertificate(ctx context.Context, hello *tls.Clien
 			timeout.Stop()
 		}
 
-		// it should now be loaded in the cache, ready to go; if not,
-		// the goroutine in charge of that probably had an error
-		return cfg.getCertDuringHandshake(ctx, hello, false)
+		return cfg.getCertAfterWaiting(ctx, logger, hello)
 	}
 
 	// looks like it's up to us to do all the work and renew the cert
@@ -901,7 +907,7 @@ func (cfg *Config) getCertFromAnyCertManager(ctx context.Context, hello *tls.Cli
 		upstreamCert, err = certManager.GetCertificate(ctx, hello)
 		if err != nil {
 			logger.Error("external certificate manager",
-				zap.String("sni", hello.ServerName),
+				zap.String("server_name", hello.ServerName),
 				zap.String("cert_manager", fmt.Sprintf("%T", certManager)),
 				zap.Int("cert_manager_idx", i),
 				zap.Error(err))
@@ -915,7 +921,7 @@ func (cfg *Config) getCertFromAnyCertManager(ctx context.Context, hello *tls.Cli
 		return Certificate{}, fmt.Errorf("external certificate manager indicated that it is unable to yield certificate: %v", err)
 	}
 	if upstreamCert == nil {
-		logger.Debug("all external certificate managers yielded no certificates and no errors", zap.String("sni", hello.ServerName))
+		logger.Debug("all external certificate managers yielded no certificates and no errors", zap.String("server_name", hello.ServerName))
 		return Certificate{}, nil
 	}
 
@@ -925,8 +931,8 @@ func (cfg *Config) getCertFromAnyCertManager(ctx context.Context, hello *tls.Cli
 	}
 
 	logger.Debug("using externally-managed certificate",
-		zap.String("sni", hello.ServerName),
-		zap.Strings("names", cert.Names),
+		zap.String("server_name", hello.ServerName),
+		zap.Strings("subjects", cert.Names),
 		zap.Time("expiration", expiresAt(cert.Leaf)))
 
 	return cert, nil

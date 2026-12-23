@@ -65,6 +65,7 @@ CertMagic - Automatic HTTPS using Let's Encrypt
 		- [Advanced use](#advanced-use)
 		- [Choosing an issuer during a TLS handshake](#choosing-an-issuer-during-a-tls-handshake)
 			- [Different issuers for DNS names and IP addresses](#different-issuers-for-dns-names-and-ip-addresses)
+		- [Staggering key rotation](#staggering-key-rotation)
 	- [Wildcard Certificates](#wildcard-certificates)
 	- [Behind a load balancer (or in a cluster)](#behind-a-load-balancer-or-in-a-cluster)
 - [The ACME Challenges](#the-acme-challenges)
@@ -382,6 +383,48 @@ Both configs can enable on-demand TLS. Give each its own issuer list and permiss
 Clients connecting by IP often omit SNI. Replace the empty-SNI rejection above with an explicit policy for the listener. If the connection's local address represents the intended certificate IP, route an empty SNI to the IP config with `DefaultServerName` unset. CertMagic can then use the local IP. Behind a proxy or NAT, that address may be private or unrelated to the public endpoint. Only authorize IPs your application is configured to serve.
 
 
+#### Staggering key rotation
+
+To migrate P-256 certificates to P-384 over three days, choose a fixed UTC start in the future and use the same value across the cluster. Hashing each public key gives it a stable offset across checks and restarts.
+
+Set these defaults before creating any configs. If you use separate configs, apply the policy to the one returned by `GetConfigForCert` as well as the one used for handshakes.
+
+```go
+start := time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC) // replace with your rollout date
+const rollout = 3 * 24 * time.Hour
+
+certmagic.Default.KeySource = certmagic.StandardKeyGenerator{KeyType: certmagic.P384}
+certmagic.Default.ReusePrivateKeys = false
+certmagic.Default.RenewAt = func(leaf *x509.Certificate) time.Time {
+	key, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+	if !ok || key.Curve != elliptic.P256() {
+		return time.Time{}
+	}
+	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	offset := binary.BigEndian.Uint64(sum[:8]) % uint64(rollout)
+	return start.Add(time.Duration(offset))
+}
+```
+
+This example uses `crypto/ecdsa`, `crypto/elliptic`, `crypto/sha256`, `crypto/x509`, `encoding/binary`, and `time`. Leave key reuse disabled on each config so renewal generates a new key. The P-384 replacement no longer matches the policy.
+
+CertMagic checks the schedule during regular maintenance or, for on-demand certificates, when a client connects. Idle names may rotate later. ARI and expiration can still trigger earlier renewal. The spread is approximate. A start more than three days in the past makes all remaining P-256 certificates eligible immediately.
+
+
+### Customizing certificate requests
+
+An issuer can implement `certmagic.CSRCustomizer` to request additional subject fields or extensions. For example, a private CA might require an organizational unit on a client certificate.
+
+```go
+func (iss *PrivateIssuer) CustomizeCSR(ctx context.Context, csr *x509.CertificateRequest) error {
+	csr.Subject.OrganizationalUnit = []string{"Operations"}
+	return nil
+}
+```
+
+CertMagic calls this method after the issuer's precheck on both issuance and renewal, including background renewals, and then signs the request. It already has the managed name as SAN, and the Must-Staple extension if enabled. Both must be kept as they are, without adding other names, otherwise this issuer is skipped. Append to `ExtraExtensions` to add extensions, instead of replacing it. Other issuers receive their own requests without these customizations.
+
+
 ### Wildcard certificates
 
 At time of writing (December 2018), Let's Encrypt only issues wildcard certificates with the DNS challenge. You can easily enable the DNS challenge with CertMagic for numerous providers (see the relevant section in the docs).
@@ -529,7 +572,9 @@ The [pkg.go.dev](https://pkg.go.dev/github.com/caddyserver/certmagic?tab=doc#OnD
 
 CertMagic relies on storage to store certificates and other TLS assets (OCSP staple cache, coordinating locks, etc). Persistent storage is a requirement when using CertMagic: ephemeral storage will likely lead to rate limiting on the CA-side as CertMagic will always have to get new certificates.
 
-By default, CertMagic stores assets on the local file system in `$HOME/.local/share/certmagic` (and honors `$XDG_DATA_HOME` if set). CertMagic will create the directory if it does not exist. If writes are denied, things will not be happy, so make sure CertMagic can write to it!
+By default, CertMagic stores assets in `$HOME/.local/share/certmagic` on Unix-like systems and `%APPDATA%\certmagic` on Windows. Setting `XDG_DATA_HOME` overrides either default and selects the `certmagic` subdirectory there. CertMagic creates the directory as needed, so make sure it can write there.
+
+On Windows, existing installations keep using `.local\share\certmagic` under the user's home directory, even if both locations exist. CertMagic also uses this location if `APPDATA` is missing or relative. To migrate, stop all instances sharing the store, move the entire `certmagic` directory to `%APPDATA%\certmagic`, then restart them. If the destination already exists, check its contents before moving anything. Applications that configure their own storage, including Caddy, are unaffected.
 
 The notion of a "cluster" or "fleet" of instances that may be serving the same site and sharing certificates, etc, is tied to storage. Simply, any instances that use the same storage facilities are considered part of the cluster. So if you deploy 100 instances of CertMagic behind a load balancer, they are all part of the same cluster if they share the same storage configuration. Sharing storage could be mounting a shared folder, or implementing some other distributed storage system such as a database server or KV store.
 
@@ -547,6 +592,23 @@ func TestFileStorage(t *testing.T) {
 
 If you write a Storage implementation, please add it to the [project wiki](https://github.com/caddyserver/certmagic/wiki/Storage-Implementations) so people can find it!
 
+
+### Externally managed ACME account keys
+
+If an HSM or KMS holds your ACME account key, supply a [`crypto.Signer`](https://pkg.go.dev/crypto#Signer) with a stable RSA or ECDSA public key. For example, given a CertMagic config `cfg` and a concurrency-safe `signer` from your provider:
+
+```go
+issuer := certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{
+    CA:         certmagic.LetsEncryptProductionCA,
+    Email:      "admin@example.com",
+    AccountKey: signer,
+})
+cfg.Issuers = []certmagic.Issuer{issuer}
+```
+
+CertMagic looks up the account and registers it if the CA reports that it does not exist. To look up an existing account without registering it, use `issuer.GetAccountWithKey(ctx, signer)`. Supply the signer on each startup. CertMagic stores only the registration metadata for that account, separately for each directory URL and public key. The same signer is used for staging retries when a test CA is configured.
+
+Use either `AccountKey` or `AccountKeyPEM`. ECDSA signers must return ASN.1 DER signatures. The provider manages account key rotation. This option leaves certificate private key generation and storage unchanged.
 
 ## Cache
 
@@ -573,6 +635,50 @@ cache.RemoveManaged([]certmagic.SubjectIssuer{{Subject: "old.example.com"}})
 ```
 
 `RemoveManaged` removes matching managed certificates from memory and stops their maintenance in this cache. It leaves the stored assets intact and does not revoke the certificates. If you use on-demand TLS, update your permission policy first so a later handshake cannot load or obtain a certificate for the removed domain.
+
+## Logging conventions
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `identifier` | String | The individual name being requested, authorized, obtained or renewed. |
+| `identifiers` | Array of strings | The names associated with a certificate, CSR or order, even when there is only one. |
+| `subjects` | Array of strings | Names covered by the certificate being selected, cached or inspected. |
+| `challenge_type` | String | The validation challenge type, such as `http-01` or `tls-alpn-01`. |
+| `server_name` | String | Server name from the TLS handshake or the name used for an on-demand operation. |
+| `remote` | String | Network address of the connecting peer. |
+| `issuer_key` | String | CertMagic’s identifier for the configured issuer. |
+| `ca` | String | ACME CA directory URL. |
+| `managed` | Boolean | Whether CertMagic manages renewal of this certificate. |
+| `hash` | String | Hash of the full certificate chain used to identify a cache entry. |
+| `expiration` | Timestamp | When CertMagic considers the certificate expired. |
+| `not_after` | Timestamp | The certificate’s inclusive X.509 validity end time. |
+| `remaining` | Duration | Time until expiration, negative for expired certificates. |
+| `distributed` | Boolean | Whether challenge data came from shared storage. |
+| `lock_key` | String | Name of the storage lock used to coordinate an operation. |
+| `ocsp_next_update` | Timestamp | OCSP response’s `NextUpdate` time. |
+| `ari_retry_after` | Timestamp | When to check ACME Renewal Information (ARI) again, if specified by the CA. |
+
+For example, a certificate selection log can show `"identifier": "www.example.com"` and `"subjects": ["*.example.com"]` together. To find most individual and resource-level operations for a name, check whether `identifier` equals the name or `identifiers` contains it. A few messages use other fields, like `subject`, `domain` or `host`.
+
+### Updating log queries
+
+Update filters and dashboards that use the previous field names. These changes apply only to structured logs. Event payloads are unchanged.
+
+| Previous log field | New log field |
+| --- | --- |
+| `challenge` | `challenge_type` |
+| `issuer` | `issuer_key` |
+| `remote_addr` | `remote` |
+| `sni` | `server_name` |
+| `cert_hash` | `hash` |
+| `lockKey` | `lock_key` |
+| `sans`, `names` | `subjects` |
+| `cert_expiry` (ARI), `not_after` (on-demand renewal failure) | `expiration` |
+| `next_update` (OCSP) | `ocsp_next_update` |
+| `next_update` (ARI), `next_ari_update`, `next_refresh` | `ari_retry_after` |
+| `renewal_time` (ARI) | `selected_time` |
+
+Raw X.509 `not_after` fields keep their name. In ARI logs, `expiration` replaces `cert_expiry` and reports the first second after the inclusive X.509 `NotAfter` timestamp.
 
 ## Events
 
