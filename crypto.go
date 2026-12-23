@@ -24,7 +24,6 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -130,34 +129,10 @@ func fastHash(input []byte) string {
 // includes the certificate file itself, the private key, and the
 // metadata file.
 func (cfg *Config) saveCertResource(ctx context.Context, issuer Issuer, cert CertificateResource) error {
-	metaBytes, err := json.MarshalIndent(cert, "", "\t")
-	if err != nil {
-		return fmt.Errorf("encoding certificate metadata: %v", err)
-	}
-
-	issuerKey := issuer.IssuerKey()
-	certKey := cert.NamesKey()
-
-	all := []keyValue{
-		{
-			key:   StorageKeys.SitePrivateKey(issuerKey, certKey),
-			value: cert.PrivateKeyPEM,
-		},
-		{
-			key:   StorageKeys.SiteCert(issuerKey, certKey),
-			value: cert.CertificatePEM,
-		},
-		{
-			key:   StorageKeys.SiteMeta(issuerKey, certKey),
-			value: metaBytes,
-		},
-	}
-
-	// Keep the cleaner from deleting a newly created folder before the
-	// first asset is written.
-	folder := StorageKeys.CertsSitePrefix(issuerKey, certKey)
+	cert.issuerKey = issuer.IssuerKey()
+	folder := StorageKeys.CertsSitePrefix(cert.issuerKey, cert.NamesKey())
 	return withStorageFolderLock(ctx, cfg.Storage, cfg.Logger, folder, func() error {
-		return storeTx(ctx, cfg.groundTruthStorage(), all)
+		return cfg.storeLockedResource(ctx, folder, cert)
 	})
 }
 
@@ -250,31 +225,16 @@ func (cfg *Config) loadCertResourceAnyIssuer(ctx context.Context, certNamesKey s
 // A resource from the local cache that is due for renewal is read from Storage
 // instead, in case another instance already renewed it.
 func (cfg *Config) loadCertResource(ctx context.Context, issuer Issuer, certNamesKey string, storage Storage) (CertificateResource, error) {
-	certRes := CertificateResource{issuerKey: issuer.IssuerKey()}
-
 	// don't use the Lookup profile because we might be loading a wildcard cert which is rejected by the Lookup profile
 	normalizedName, err := idna.ToASCII(certNamesKey)
 	if err != nil {
 		return CertificateResource{}, fmt.Errorf("converting '%s' to ASCII: %v", certNamesKey, err)
 	}
 
-	keyBytes, err := storage.Load(ctx, StorageKeys.SitePrivateKey(certRes.issuerKey, normalizedName))
+	key := StorageKeys.CertsSitePrefix(issuer.IssuerKey(), normalizedName)
+	certRes, err := loadStoredResource(ctx, storage, key, issuer.IssuerKey())
 	if err != nil {
 		return CertificateResource{}, err
-	}
-	certRes.PrivateKeyPEM = keyBytes
-	certBytes, err := storage.Load(ctx, StorageKeys.SiteCert(certRes.issuerKey, normalizedName))
-	if err != nil {
-		return CertificateResource{}, err
-	}
-	certRes.CertificatePEM = certBytes
-	metaBytes, err := storage.Load(ctx, StorageKeys.SiteMeta(certRes.issuerKey, normalizedName))
-	if err != nil {
-		return CertificateResource{}, err
-	}
-	err = json.Unmarshal(metaBytes, &certRes)
-	if err != nil {
-		return CertificateResource{}, fmt.Errorf("decoding certificate metadata: %v", err)
 	}
 
 	// the local cache only learns of renewals this instance does, so a cached

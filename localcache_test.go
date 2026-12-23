@@ -167,7 +167,7 @@ func TestLocalCache(t *testing.T) {
 	}
 
 	// deleting the site assets evicts them from the local cache too
-	err = cfg.deleteSiteAssets(ctx, am.IssuerKey(), domain)
+	err = cfg.deleteSiteAssets(ctx, am.IssuerKey(), domain, []byte("renewed certificate"))
 	if err != nil {
 		t.Fatalf("Expected no error deleting site assets, got: %v", err)
 	}

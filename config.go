@@ -1355,7 +1355,7 @@ func (cfg *Config) RevokeCert(ctx context.Context, domain string, reason int, in
 			return fmt.Errorf("issuer %d (%s): %v", i, issuerKey, err)
 		}
 
-		err = cfg.deleteSiteAssets(ctx, issuerKey, domain)
+		err = cfg.deleteSiteAssets(ctx, issuerKey, domain, certRes.CertificatePEM)
 		if err != nil {
 			return fmt.Errorf("certificate revoked, but unable to fully clean up assets from issuer %s: %v", issuerKey, err)
 		}
@@ -1532,28 +1532,33 @@ func (cfg *Config) storageHasCertResources(ctx context.Context, issuer Issuer, d
 		cfg.Storage.Exists(ctx, metaKey)
 }
 
-// deleteSiteAssets deletes the folder in storage containing the
-// certificate, private key, and metadata file for domain from the
-// issuer with the given issuer key.
-func (cfg *Config) deleteSiteAssets(ctx context.Context, issuerKey, domain string) error {
-	storage := cfg.groundTruthStorage()
-	err := storage.Delete(ctx, StorageKeys.SiteCert(issuerKey, domain))
+// deleteSiteAssets rechecks the revoked certificate under the folder lock.
+// Another instance may have replaced it while the revocation was in flight.
+func (cfg *Config) deleteSiteAssets(ctx context.Context, issuerKey, domain string, observed []byte) error {
+	folder := StorageKeys.CertsSitePrefix(issuerKey, domain)
+	err := withStorageFolderLock(ctx, cfg.Storage, cfg.Logger, folder, func() error {
+		// The copy cached before revocation is obsolete even if a peer
+		// has already removed or replaced the authoritative certificate.
+		if cfg.LocalCache != nil {
+			defer evictResource(ctx, cfg.LocalCache, cfg.Logger, folder)
+		}
+		current, err := cfg.Storage.Load(ctx, StorageKeys.SiteCert(issuerKey, domain))
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(current, observed) {
+			return nil
+		}
+		return deleteResource(ctx, cfg.Storage, folder)
+	})
 	if err != nil {
-		return fmt.Errorf("deleting certificate file: %v", err)
+		return err
 	}
-	err = storage.Delete(ctx, StorageKeys.SitePrivateKey(issuerKey, domain))
-	if err != nil {
-		return fmt.Errorf("deleting private key: %v", err)
-	}
-	err = storage.Delete(ctx, StorageKeys.SiteMeta(issuerKey, domain))
-	if err != nil {
-		return fmt.Errorf("deleting metadata file: %v", err)
-	}
-	err = storage.Delete(ctx, StorageKeys.CertsSitePrefix(issuerKey, domain))
-	if err != nil {
-		return fmt.Errorf("deleting site asset folder: %v", err)
-	}
-	return nil
+	// the folder may still have other assets, like archived keys
+	return deleteEmptySiteFolder(ctx, cfg.Storage, cfg.Logger, folder)
 }
 
 // lockKey returns a key for a lock that is specific to the operation
