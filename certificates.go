@@ -457,7 +457,7 @@ func (cfg *Config) CacheUnmanagedCertificatePEMBytesAsReplacement(ctx context.Co
 	}
 	cfg.certCache.mu.Lock()
 	for _, san := range cert.Names {
-		existingCerts := cfg.certCache.getAllMatchingCerts(san)
+		existingCerts := cfg.certCache.unsyncedGetAllMatchingCerts(san)
 		for _, existingCert := range existingCerts {
 			cfg.certCache.removeCertificate(existingCert)
 		}

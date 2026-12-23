@@ -420,6 +420,24 @@ func TestFillCertFromLeafNames(t *testing.T) {
 	}
 }
 
+func TestCacheUnmanagedCertificateAsReplacement(t *testing.T) {
+	const domain = "example.com"
+	cfg, issuer, _, _ := testLocalCacheConfig(t)
+	cfg.OCSP.DisableStapling = true
+	old := testIssuedCertResource(t, issuer, domain, time.Now().Add(-time.Hour))
+	if _, err := cfg.CacheUnmanagedCertificatePEMBytes(t.Context(), old.CertificatePEM, old.PrivateKeyPEM, nil); err != nil {
+		t.Fatal(err)
+	}
+	fresh := testIssuedCertResource(t, issuer, domain, time.Now())
+	hash, err := cfg.CacheUnmanagedCertificatePEMBytesAsReplacement(t.Context(), fresh.CertificatePEM, fresh.PrivateKeyPEM, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if certs := cfg.certCache.AllMatchingCertificates(domain); len(certs) != 1 || certs[0].hash != hash {
+		t.Errorf("expected only the replacement in the cache, got %d certificates", len(certs))
+	}
+}
+
 // Issuers can add names and sort them. Maintenance must still
 // find the certificate under the name that it was obtained for.
 func TestManagedCertificateNameOrder(t *testing.T) {
