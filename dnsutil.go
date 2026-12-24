@@ -348,14 +348,22 @@ func lookupNameservers(ctx context.Context, logger *zap.Logger, fqdn string, res
 	return nil, errors.New("could not determine authoritative nameservers")
 }
 
-// Update FQDN with CNAME if any
+// updateDomainWithCName returns the name at the end of the CNAME chain
+// that starts at fqdn in r, or fqdn itself if it has no CNAME record.
 func updateDomainWithCName(r *dns.Msg, fqdn string) string {
+	targets := make(map[string]string)
 	for _, rr := range r.Answer {
 		if cn, ok := rr.(*dns.CNAME); ok {
-			if cn.Hdr.Name == fqdn {
-				return cn.Target
-			}
+			targets[strings.ToLower(cn.Hdr.Name)] = cn.Target
 		}
+	}
+	// a chain can't be longer than the number of records, unless it is a loop
+	for range targets {
+		target, ok := targets[strings.ToLower(fqdn)]
+		if !ok {
+			break
+		}
+		fqdn = target
 	}
 	return fqdn
 }

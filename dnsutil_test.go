@@ -359,3 +359,32 @@ func TestCheckAuthoritativeNss(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateDomainWithCName(t *testing.T) {
+	cname := func(name, target string) dns.RR {
+		return &dns.CNAME{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET}, Target: target}
+	}
+	txt := &dns.TXT{Hdr: dns.RR_Header{Name: "c.example.net.", Rrtype: dns.TypeTXT, Class: dns.ClassINET}, Txt: []string{"value"}}
+
+	for _, tc := range []struct {
+		desc   string
+		answer []dns.RR
+		expect string
+	}{
+		{"no records", nil, "a.example.com."},
+		{"no CNAME", []dns.RR{txt}, "a.example.com."},
+		{"one CNAME", []dns.RR{cname("a.example.com.", "c.example.net."), txt}, "c.example.net."},
+		{"chain", []dns.RR{cname("a.example.com.", "b.example.org."), cname("b.example.org.", "c.example.net."), txt}, "c.example.net."},
+		{"chain in another order and case", []dns.RR{cname("B.example.org.", "c.example.net."), cname("A.example.com.", "b.example.org.")}, "c.example.net."},
+		{"unrelated CNAME", []dns.RR{cname("x.example.com.", "c.example.net.")}, "a.example.com."},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			if actual := updateDomainWithCName(&dns.Msg{Answer: tc.answer}, "a.example.com."); actual != tc.expect {
+				t.Errorf("expected %q, got %q", tc.expect, actual)
+			}
+		})
+	}
+
+	// a loop must not hang
+	updateDomainWithCName(&dns.Msg{Answer: []dns.RR{cname("a.example.com.", "b.example.org."), cname("b.example.org.", "a.example.com.")}}, "a.example.com.")
+}
