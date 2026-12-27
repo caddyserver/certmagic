@@ -25,6 +25,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/caddyserver/certmagic/internal/atomicfile"
@@ -254,7 +255,12 @@ func (s *FileStorage) TryLock(ctx context.Context, name string) (bool, error) {
 
 // Unlock releases the lock for name.
 func (s *FileStorage) Unlock(_ context.Context, name string) error {
-	return os.Remove(s.lockFilename(name))
+	filename := s.lockFilename(name)
+	// Stop refreshing before removing: if the refresh goroutine holds
+	// the file open, removal fails on Windows and the lock would never
+	// become stale.
+	stopLockRefresher(filename)
+	return os.Remove(filename)
 }
 
 func (s *FileStorage) String() string {
@@ -318,22 +324,78 @@ func createLockfile(filename string) error {
 		return err
 	}
 
-	go keepLockfileFresh(filename, created)
+	startLockRefresher(filename, created)
 
 	return nil
 }
 
+// lockRefreshers tracks the refresh goroutine started for each lock
+// acquired by this process, keyed by lock file path, so that Unlock can
+// stop the refresh even if removing the lock file fails.
+var (
+	lockRefreshersMu sync.Mutex
+	lockRefreshers   = make(map[string]*lockRefresher)
+)
+
+// lockRefresher is the refresh goroutine of an acquired lock.
+type lockRefresher struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// startLockRefresher starts refreshing the lock file at filename until
+// the lock is released or replaced.
+func startLockRefresher(filename string, created time.Time) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &lockRefresher{cancel: cancel, done: make(chan struct{})}
+
+	lockRefreshersMu.Lock()
+	if old := lockRefreshers[filename]; old != nil {
+		old.cancel()
+	}
+	lockRefreshers[filename] = r
+	lockRefreshersMu.Unlock()
+
+	go func() {
+		defer func() {
+			lockRefreshersMu.Lock()
+			if lockRefreshers[filename] == r {
+				delete(lockRefreshers, filename)
+			}
+			lockRefreshersMu.Unlock()
+			close(r.done)
+		}()
+		keepLockfileFresh(ctx, filename, created)
+	}()
+}
+
+// stopLockRefresher stops the refresh goroutine for filename, if any,
+// and waits for it to finish so that it no longer holds the lock file
+// open when Unlock removes it.
+func stopLockRefresher(filename string) {
+	lockRefreshersMu.Lock()
+	r := lockRefreshers[filename]
+	delete(lockRefreshers, filename)
+	lockRefreshersMu.Unlock()
+	if r == nil {
+		return
+	}
+	r.cancel()
+	<-r.done
+}
+
 // keepLockfileFresh continuously updates the lock file
 // at filename with the current timestamp. It stops
-// when the file disappears (happy path = lock released)
-// or was created at a different time (lock released and
-// acquired again, maybe by another process that relies
-// on it becoming stale if it crashes), or when there is
-// an error at any point. Since it polls
+// when the lock is released (the context is canceled, or
+// the file disappears), when the file was created at a
+// different time (lock released and acquired again, maybe
+// by another process that relies on it becoming stale if
+// it crashes), or when there is an error at any point.
+// Since it polls
 // every lockFreshnessInterval, this function might
 // not terminate until up to lockFreshnessInterval after
 // the lock is released.
-func keepLockfileFresh(filename string, created time.Time) {
+func keepLockfileFresh(ctx context.Context, filename string, created time.Time) {
 	defer func() {
 		if err := recover(); err != nil {
 			buf := make([]byte, stackTraceBufferSize)
@@ -343,7 +405,11 @@ func keepLockfileFresh(filename string, created time.Time) {
 	}()
 
 	for {
-		time.Sleep(lockFreshnessInterval)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(lockFreshnessInterval):
+		}
 		done, err := updateLockfileFreshness(filename, created)
 		if err != nil {
 			defaultLogger.Sugar().Errorf("Keeping lock file fresh: %v - terminating lock maintenance (lockfile: %s)", err, filename)
