@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -196,4 +197,96 @@ func TestFileStorageLockRefreshOnlyOwn(t *testing.T) {
 		// let the refresh goroutine exit before leaving virtual time
 		time.Sleep(2 * lockFreshnessInterval)
 	})
+}
+
+// An Unlock can race with the refresh goroutine holding the lock file
+// open, causing the removal to fail (a sharing violation on Windows).
+// Even then, releasing the lock must stop the refresh so the lock
+// becomes stale and can be taken over.
+func TestFileStorageLockUnlockStopsRefreshWhenRemoveFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &FileStorage{Path: t.TempDir()}
+		const name = "unlock-remove-failure"
+		ctx, cancel := context.WithTimeout(t.Context(), 4*lockFreshnessInterval)
+		defer cancel()
+
+		if err := s.Lock(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+		filename := s.lockFilename(name)
+		t.Cleanup(func() {
+			// Let any surviving refresh goroutine notice the lock is gone.
+			_ = os.Chmod(s.lockDir(), 0700)
+			for range 10 {
+				if err := os.Remove(filename); err == nil || os.IsNotExist(err) {
+					break
+				}
+				time.Sleep(lockFreshnessInterval)
+			}
+			time.Sleep(2 * lockFreshnessInterval)
+		})
+
+		before, err := readLockMeta(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		unblock := blockLockfileRemoval(t, s, filename)
+		err = s.Unlock(ctx, name)
+		unblock()
+		if err == nil {
+			t.Fatal("Unlock succeeded, want a removal error")
+		}
+
+		// Wait past the point where a still-running refresh goroutine
+		// would have updated the lock and kept it fresh.
+		time.Sleep(3 * lockFreshnessInterval)
+
+		after, err := readLockMeta(filename)
+		if err != nil {
+			t.Fatalf("reading lock file after failed Unlock: %v", err)
+		}
+		if !after.Updated.Equal(before.Updated) {
+			t.Fatalf("lock file was refreshed after Unlock: updated %v -> %v", before.Updated, after.Updated)
+		}
+		if !fileLockIsStale(after) {
+			t.Fatalf("lock is still fresh after Unlock (updated %v)", after.Updated)
+		}
+
+		// The stale lock must be recoverable by a later Lock.
+		if err := s.Lock(ctx, name); err != nil {
+			t.Fatalf("taking over lock after failed Unlock: %v", err)
+		}
+		if err := s.Unlock(ctx, name); err != nil {
+			t.Fatalf("Unlock after takeover: %v", err)
+		}
+	})
+}
+
+// blockLockfileRemoval makes removing filename fail and returns a
+// function that allows removal again. On Windows it holds an open
+// handle, as a concurrent lock refresh does; elsewhere it removes write
+// permission from the lock directory while leaving the file writable.
+func blockLockfileRemoval(t *testing.T, s *FileStorage, filename string) func() {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		f, err := os.OpenFile(filename, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("opening lock file: %v", err)
+		}
+		return func() {
+			if err := f.Close(); err != nil {
+				t.Errorf("closing lock file: %v", err)
+			}
+		}
+	}
+	dir := s.lockDir()
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatalf("making lock directory read-only: %v", err)
+	}
+	return func() {
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Errorf("restoring lock directory permissions: %v", err)
+		}
+	}
 }
