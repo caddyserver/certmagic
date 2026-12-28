@@ -23,8 +23,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
-  "fmt"
-  "math/big"
+	"fmt"
+	"math/big"
 	"net"
 	"runtime"
 	"strings"
@@ -775,5 +775,27 @@ func TestGetCertificateNotInStorageWithFullCache(t *testing.T) {
 	cfg.FallbackServerName = name
 	if cert, err := cfg.GetCertificateWithContext(t.Context(), hello); err != nil || cert.Leaf == nil || cert.Leaf.VerifyHostname(name) != nil {
 		t.Errorf("fallback certificate not used (error: %v)", err)
+	}
+}
+
+func TestNormalizedName(t *testing.T) {
+	tests := []struct {
+		name       string
+		serverName string
+		want       string
+	}{
+		{
+			name:       "IPv6 Address",
+			serverName: "2001:0db8:0000:0000:0000:0000:0000:0001",
+			want:       "2001:db8::1",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := normalizedName(tt.serverName)
+			if got != tt.want {
+				t.Errorf("normalizedName() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

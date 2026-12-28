@@ -560,3 +560,19 @@ func TestMismatchedKeyInStorage(t *testing.T) {
 		}
 	}
 }
+
+func TestManageSyncIPv6Address(t *testing.T) {
+	const name = "2001:0db8:0000:0000:0000:0000:0000:0001"
+	t.Run("Manage certificates for IPv6 Address", func(t *testing.T) {
+		ctx := t.Context()
+		issuer := &fakeIssuer{key: "local"}
+		cfg, _, _, _ := testLocalCacheConfig(t)
+		cfg.Issuers = []Issuer{issuer}
+		cfg.KeySource = DefaultKeyGenerator
+		cfg.OCSP.DisableStapling = true
+		err := cfg.ManageSync(ctx, []string{name})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}

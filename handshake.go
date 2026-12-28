@@ -1029,6 +1029,13 @@ func localIPFromConn(c net.Conn) string {
 // normalizedName returns a cleaned form of serverName that is
 // used for consistency when referring to a SNI value.
 func normalizedName(serverName string) string {
+	// Using RFC 5952 recommendation format for IPv6.
+	// Ensure that the keys used for storing certificate resource into
+	// and loading certificate resource from the storage backend remain consistent.
+	ip := net.ParseIP(serverName)
+	if ip != nil {
+		serverName = ip.String()
+	}
 	return strings.ToLower(strings.TrimSpace(serverName))
 }
 
