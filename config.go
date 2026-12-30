@@ -481,6 +481,9 @@ func (cfg *Config) manageAll(ctx context.Context, domainNames []string, async bo
 
 		// otherwise, begin management immediately
 		if async {
+			if ctx.Err() != nil || cfg.certCache.isStopped() {
+				continue
+			}
 			// don't block loading, since stapling OCSP uses the network and could block all other certs
 			// from being managed... (kind of tricky to make it truly async any lower-level than this)
 			endLoad := cfg.certCache.beginManagedLoad(domainName) // before returning, so handshakes know to wait
@@ -505,69 +508,126 @@ func (cfg *Config) manageAll(ctx context.Context, domainNames []string, async bo
 }
 
 func (cfg *Config) manageOne(ctx context.Context, domainName string, async bool) error {
-	// if certificate is already being managed, nothing to do; maintenance will continue
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if async && cfg.certCache.isStopped() {
+		return cfg.certCache.ctx.Err()
+	}
+
+	// If a managed certificate is already cached and does not need renewal or
+	// forced replacement, nothing to do; periodic maintenance will continue.
+	// If it does need renewal (for example, a previous config's startup renewal
+	// was canceled by a config reload, or is about to be), proceed so the new
+	// config ensures it is renewed promptly instead of waiting for maintenance.
+	var cert Certificate
+	var alreadyManaged bool
 	certs := cfg.certCache.getAllMatchingCerts(domainName)
-	for _, cert := range certs {
-		if cert.managed {
-			return nil
+	for _, c := range certs {
+		if c.managed {
+			if !cfg.certNeedsRenewal(c.Leaf, c.ari, false) && !certShouldBeForceRenewed(c) {
+				return nil
+			}
+			cert = c
+			alreadyManaged = true
 		}
 	}
 
-	// first try loading existing certificate from storage
-	cert, err := cfg.CacheManagedCertificate(ctx, domainName)
-	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errUnusableCert) {
-			return fmt.Errorf("%s: caching certificate: %v", domainName, err)
-		}
-		// if we don't have a usable one in storage, obtain one
-		obtain := func() error {
-			var err error
-			if async {
-				err = cfg.ObtainCertAsync(ctx, domainName)
-			} else {
-				err = cfg.ObtainCertSync(ctx, domainName)
-			}
-			if err != nil {
-				return fmt.Errorf("%s: obtaining certificate: %w", domainName, err)
-			}
-			cert, err = cfg.CacheManagedCertificate(ctx, domainName)
-			if err != nil {
-				return fmt.Errorf("%s: caching certificate after obtaining it: %v", domainName, err)
-			}
-			return nil
-		}
+	if !alreadyManaged {
+		loadCtx := ctx
 		if async {
-			// Leave the job name empty so as to allow duplicate 'obtain'
-			// jobs; this is because Caddy calls ManageAsync() before the
-			// previous config is stopped (and before its context is
-			// canceled), which means that if an obtain job is still
-			// running for the same domain, Submit() would not queue the
-			// new one because it is still running, even though it is
-			// (probably) about to be canceled (it might not if the new
-			// config fails to finish loading, however). In any case, we
-			// presume it is safe to enqueue a duplicate obtain job because
-			// either the old one (or sometimes the new one) is about to be
-			// canceled. This seems like reasonable logic for any consumer
-			// of this lib. See https://github.com/caddyserver/caddy/issues/3202
-			jm.Submit(cfg.Logger, "", obtain)
-			return nil
+			var cancel context.CancelFunc
+			loadCtx, cancel = cfg.certCache.contextWithStop(ctx)
+			defer cancel()
 		}
-		return obtain()
+		if err := loadCtx.Err(); err != nil {
+			return err
+		}
+
+		// first try loading existing certificate from storage
+		var err error
+		cert, err = cfg.CacheManagedCertificate(loadCtx, domainName)
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errUnusableCert) {
+				return fmt.Errorf("%s: caching certificate: %v", domainName, err)
+			}
+			// if we don't have a usable one in storage, obtain one
+			obtain := func() error {
+				jobCtx := ctx
+				if async {
+					var cancel context.CancelFunc
+					jobCtx, cancel = cfg.certCache.contextWithStop(ctx)
+					defer cancel()
+				}
+				if err := jobCtx.Err(); err != nil {
+					return err
+				}
+				var err error
+				if async {
+					err = cfg.ObtainCertAsync(jobCtx, domainName)
+				} else {
+					err = cfg.ObtainCertSync(jobCtx, domainName)
+				}
+				if err != nil {
+					return fmt.Errorf("%s: obtaining certificate: %w", domainName, err)
+				}
+				_, err = cfg.CacheManagedCertificate(jobCtx, domainName)
+				if err != nil {
+					return fmt.Errorf("%s: caching certificate after obtaining it: %v", domainName, err)
+				}
+				return nil
+			}
+			if async {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if cfg.certCache.isStopped() {
+					return cfg.certCache.ctx.Err()
+				}
+				// Leave the job name empty so as to allow duplicate 'obtain'
+				// jobs; this is because Caddy calls ManageAsync() before the
+				// previous config is stopped (and before its context is
+				// canceled), which means that if an obtain job is still
+				// running for the same domain, Submit() would not queue the
+				// new one because it is still running, even though it is
+				// (probably) about to be canceled (it might not if the new
+				// config fails to finish loading, however). In any case, we
+				// presume it is safe to enqueue a duplicate obtain job because
+				// either the old one (or sometimes the new one) is about to be
+				// canceled. This seems like reasonable logic for any consumer
+				// of this lib. See https://github.com/caddyserver/caddy/issues/3202
+				jm.Submit(cfg.Logger, "", obtain)
+				return nil
+			}
+			return obtain()
+		}
 	}
 
 	// for an existing certificate, make sure it is renewed; or if it is revoked,
 	// force a renewal even if it's not expiring
 	renew := func() error {
+		jobCtx := ctx
+		if async {
+			var cancel context.CancelFunc
+			jobCtx, cancel = cfg.certCache.contextWithStop(ctx)
+			defer cancel()
+		}
+		if err := jobCtx.Err(); err != nil {
+			return err
+		}
+		cert := cert
+		var err error
+
 		// first, ensure status is not revoked (it was just refreshed in CacheManagedCertificate above)
 		if !cert.Expired() && cert.ocsp != nil && cert.ocsp.Status == ocsp.Revoked {
-			_, err = cfg.forceRenew(ctx, cfg.Logger, cert)
+			_, err = cfg.forceRenew(jobCtx, cfg.Logger, cert)
 			return err
 		}
 
 		// ensure ARI is updated before we check whether the cert needs renewing
 		// (we ignore the second return value because we already check if needs renewing anyway)
 		if !cfg.DisableARI && cert.ari.NeedsRefresh() {
-			cert, _, err = cfg.updateARI(ctx, cert, cfg.Logger)
+			cert, _, err = cfg.updateARI(jobCtx, cert, cfg.Logger)
 			if err != nil {
 				cfg.Logger.Error("updating ARI upon managing", zap.Error(err))
 			}
@@ -575,17 +635,16 @@ func (cfg *Config) manageOne(ctx context.Context, domainName string, async bool)
 
 		// otherwise, simply renew the certificate if needed
 		if cert.NeedsRenewal(cfg) {
-			var err error
 			if async {
-				err = cfg.RenewCertAsync(ctx, domainName, false)
+				err = cfg.RenewCertAsync(jobCtx, domainName, false)
 			} else {
-				err = cfg.RenewCertSync(ctx, domainName, false)
+				err = cfg.RenewCertSync(jobCtx, domainName, false)
 			}
 			if err != nil {
 				return fmt.Errorf("%s: renewing certificate: %w", domainName, err)
 			}
 			// successful renewal, so update in-memory cache
-			_, err = cfg.reloadManagedCertificate(ctx, cert)
+			_, err = cfg.reloadManagedCertificate(jobCtx, cert)
 			if err != nil {
 				return fmt.Errorf("%s: reloading renewed certificate into memory: %v", domainName, err)
 			}
@@ -595,7 +654,28 @@ func (cfg *Config) manageOne(ctx context.Context, domainName string, async bool)
 	}
 
 	if async {
-		jm.Submit(cfg.Logger, "renew_"+domainName, renew)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if cfg.certCache.isStopped() {
+			return cfg.certCache.ctx.Err()
+		}
+		startupRenewKey := domainName
+		if len(cert.Names) > 0 {
+			startupRenewKey = cert.Names[0]
+		}
+		endStartupRenewal := cfg.certCache.beginStartupRenewal(startupRenewKey)
+		// Leave the job name empty for the same reason as 'obtain' above:
+		// during a config reload, the new config calls ManageAsync() before
+		// the previous config's context is canceled, so deduplicating by
+		// name would drop the new config's renewal job right before the old
+		// one is canceled. Storage locks serialize concurrent renewals and
+		// prevent duplicate issuance, while startupRenewals deduplicates
+		// against periodic maintenance. See https://github.com/caddyserver/certmagic/issues/464
+		jm.Submit(cfg.Logger, "", func() error {
+			defer endStartupRenewal()
+			return renew()
+		})
 		return nil
 	}
 	return renew()
@@ -999,7 +1079,14 @@ func (cfg *Config) renewStoredCert(ctx context.Context, name string, force, retr
 	}()
 	log.Info("lock acquired", zap.String("identifier", name))
 
+	return cfg.renewStoredCertWithLock(ctx, log, name, lockKey, force, retry, interactive, live)
+}
+
+// renewStoredCertWithLock renews the certificate in storage while the caller
+// already holds the issuance lock for name.
+func (cfg *Config) renewStoredCertWithLock(ctx context.Context, log *zap.Logger, name, lockKey string, force, retry, interactive bool, live *managedRenewal) error {
 	var missingInStorage bool
+	var err error
 	f := func(ctx context.Context) error {
 		// renew lease on the certificate store lock if the store implementation supports it;
 		// prevents the lock from being acquired by another process/instance while we're renewing
