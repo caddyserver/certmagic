@@ -151,3 +151,15 @@ func TestEarliestManagedExpirationConcurrentEviction(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCacheStopIdempotent(t *testing.T) {
+	c := NewCache(CacheOptions{GetConfigForCert: func(Certificate) (*Config, error) { return new(Config), nil }})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			c.Stop()
+		})
+	}
+	wg.Wait()
+	c.Stop()
+}

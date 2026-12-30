@@ -15,6 +15,7 @@
 package certmagic
 
 import (
+	"context"
 	"fmt"
 	weakrand "math/rand/v2"
 	"strings"
@@ -74,6 +75,17 @@ type Cache struct {
 	// Manual renewals in progress, keyed by exact subject and protected by mu.
 	renewals map[string]*managedRenewal
 
+	// Active start-up renewals per subject, so periodic maintenance does not
+	// pile redundant blocked workers onto the same storage lock while a
+	// start-up renewal is running or backing off.
+	startupRenewals   map[string]int
+	startupRenewalsMu sync.Mutex
+
+	// Cache lifecycle context canceled by Stop().
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopOnce sync.Once
+
 	// Close this channel to cancel asset maintenance
 	stopChan chan struct{}
 
@@ -106,9 +118,12 @@ type Cache struct {
 // is being terminated, so that it can clean up
 // any locks for other processes to unblock!
 func NewCache(opts CacheOptions) *Cache {
+	ctx, cancel := context.WithCancel(context.Background())
 	c := &Cache{
 		cache:      make(map[string]Certificate),
 		cacheIndex: make(map[string][]string),
+		ctx:        ctx,
+		cancel:     cancel,
 		stopChan:   make(chan struct{}),
 		doneChan:   make(chan struct{}),
 		logger:     opts.Logger,
@@ -155,8 +170,67 @@ func (certCache *Cache) SetOptions(opts CacheOptions) {
 // stopping is complete. Once a cache is
 // stopped, it cannot be reused.
 func (certCache *Cache) Stop() {
-	close(certCache.stopChan) // signal to stop
-	<-certCache.doneChan      // wait for stop to complete
+	certCache.stopOnce.Do(func() {
+		if certCache.cancel != nil {
+			certCache.cancel()
+		}
+		if certCache.stopChan != nil {
+			close(certCache.stopChan) // signal to stop
+		}
+	})
+	if certCache.doneChan != nil {
+		<-certCache.doneChan // wait for stop to complete
+	}
+}
+
+func (certCache *Cache) isStopped() bool {
+	return certCache != nil && certCache.ctx != nil && certCache.ctx.Err() != nil
+}
+
+func (certCache *Cache) beginStartupRenewal(name string) (end func()) {
+	certCache.startupRenewalsMu.Lock()
+	if certCache.startupRenewals == nil {
+		certCache.startupRenewals = make(map[string]int)
+	}
+	certCache.startupRenewals[name]++
+	certCache.startupRenewalsMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			certCache.startupRenewalsMu.Lock()
+			certCache.startupRenewals[name]--
+			if certCache.startupRenewals[name] <= 0 {
+				delete(certCache.startupRenewals, name)
+			}
+			certCache.startupRenewalsMu.Unlock()
+		})
+	}
+}
+
+func (certCache *Cache) hasActiveStartupRenewal(name string) bool {
+	certCache.startupRenewalsMu.Lock()
+	defer certCache.startupRenewalsMu.Unlock()
+	return certCache.startupRenewals[name] > 0
+}
+
+// contextWithStop returns a context that is canceled when either ctx is
+// canceled or certCache is stopped. Callers must call the returned cancel
+// function when finished to release resources.
+func (certCache *Cache) contextWithStop(ctx context.Context) (context.Context, context.CancelFunc) {
+	if certCache == nil || certCache.ctx == nil {
+		return ctx, func() {}
+	}
+	derived, cancel := context.WithCancel(ctx)
+	if certCache.ctx.Err() != nil {
+		cancel()
+		return derived, cancel
+	}
+	stop := context.AfterFunc(certCache.ctx, cancel)
+	return derived, func() {
+		stop()
+		cancel()
+	}
 }
 
 // CacheOptions is used to configure certificate caches.

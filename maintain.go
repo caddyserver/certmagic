@@ -17,6 +17,7 @@ package certmagic
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -63,7 +64,11 @@ func (certCache *Cache) maintainAssets(panicCount int) {
 
 	log.Info("started background certificate maintenance")
 
-	ctx, cancel := context.WithCancel(context.Background())
+	parentCtx := certCache.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
 	for {
@@ -239,6 +244,12 @@ func (certCache *Cache) queueRenewalTask(ctx context.Context, oldCert Certificat
 	renewName := oldCert.Names[0]
 	jobName := "renew_" + renewName
 
+	if certCache.hasActiveStartupRenewal(renewName) {
+		log.Debug("certificate is due for renewal, but a start-up renewal is already active; skipping",
+			zap.Strings("identifiers", oldCert.Names))
+		return nil
+	}
+
 	// If a previous attempt for this name failed, don't try again until the
 	// backoff schedule (the same retryIntervals used by doWithRetry) says
 	// we're allowed to. This is what actually paces retries now: each
@@ -259,9 +270,9 @@ func (certCache *Cache) queueRenewalTask(ctx context.Context, oldCert Certificat
 		zap.Strings("identifiers", oldCert.Names),
 		zap.Duration("remaining", timeLeft))
 
-	// Queue up this renewal job (is a no-op if already active or queued,
-	// e.g. because this same certificate was independently queued for
-	// renewal elsewhere, such as manageOne or an on-demand handshake).
+	// Queue up this renewal job (is a no-op if already active or queued
+	// by another maintenance tick or on-demand handshake; start-up renewals
+	// from manageOne are deduplicated via hasActiveStartupRenewal above).
 	// Since this job makes only a single attempt (renewCertOnce) instead of
 	// looping internally for up to maxRetryDuration, it will not block
 	// future maintenance ticks from making progress once it returns.
@@ -955,6 +966,41 @@ func cleanupExpiredCertAsset(ctx context.Context, storage Storage, logger *zap.L
 // forceRenew forcefully renews cert and replaces it in the cache, and returns the new certificate. It is intended
 // for use primarily in the case of cert revocation. This MUST NOT be called within a lock on cfg.certCacheMu.
 func (cfg *Config) forceRenew(ctx context.Context, logger *zap.Logger, cert Certificate) (Certificate, error) {
+	if len(cert.Names) == 0 {
+		return cert, fmt.Errorf("cannot forcefully renew certificate with no names")
+	}
+	if err := ctx.Err(); err != nil {
+		return cert, err
+	}
+
+	renewName := cert.Names[0]
+
+	// Fast path: if cert is no longer in the cache and a healthy managed
+	// replacement is already cached, another concurrent renewal already won.
+	if cert.hash != "" && cfg.certCache != nil {
+		cfg.certCache.mu.RLock()
+		_, stillCached := cfg.certCache.cache[cert.hash]
+		var replacement Certificate
+		var replaced bool
+		if !stillCached {
+			for _, c := range cfg.certCache.unsyncedGetAllMatchingCerts(renewName) {
+				if c.managed && !certShouldBeForceRenewed(c) {
+					replacement = c
+					replaced = true
+					break
+				}
+			}
+		}
+		cfg.certCache.mu.RUnlock()
+		if replaced && !cfg.certNeedsRenewal(replacement.Leaf, replacement.ari, false) {
+			return replacement, nil
+		}
+	}
+
+	if len(cfg.Issuers) == 0 {
+		return cert, fmt.Errorf("no issuers configured; impossible to renew or check existing certificate in storage")
+	}
+
 	if cert.ocsp != nil && cert.ocsp.Status == ocsp.Revoked {
 		logger.Warn("OCSP status for managed certificate is REVOKED; attempting to replace with new certificate",
 			zap.Strings("identifiers", cert.Names),
@@ -965,7 +1011,52 @@ func (cfg *Config) forceRenew(ctx context.Context, logger *zap.Logger, cert Cert
 			zap.Time("expiration", expiresAt(cert.Leaf)))
 	}
 
-	renewName := cert.Names[0]
+	// Acquire the issuance lock before inspecting storage or moving a
+	// compromised private key so concurrent force renewals (e.g., during a
+	// config reload) cannot race on key deletion or issue duplicate
+	// certificates after another renewal has already replaced cert.
+	lockName := cfg.transformSubject(ctx, logger, renewName)
+	if err := cfg.checkStorage(ctx); err != nil {
+		return cert, fmt.Errorf("failed storage check: %v - storage is probably misconfigured", err)
+	}
+
+	lockKey := cfg.lockKey(certIssueLockOp, lockName)
+	logger.Info("acquiring lock", zap.String("identifier", lockName))
+	if err := acquireLock(ctx, cfg.Storage, lockKey); err != nil {
+		return cert, fmt.Errorf("unable to acquire lock '%s': %v", lockKey, err)
+	}
+	locked := true
+	unlock := func() {
+		if !locked {
+			return
+		}
+		locked = false
+		logger.Info("releasing lock", zap.String("identifier", lockName))
+		if err := releaseLock(ctx, cfg.Storage, lockKey); err != nil {
+			logger.Error("unable to unlock",
+				zap.String("identifier", lockName),
+				zap.String("lock_key", lockKey),
+				zap.Error(err))
+		}
+	}
+	defer unlock()
+	logger.Info("lock acquired", zap.String("identifier", lockName))
+
+	// Re-check storage under the issuance lock: if another concurrent renewal
+	// (or another cluster instance) already replaced cert with a different,
+	// usable certificate that does not need renewal, leave its private key
+	// intact, skip re-issuance, and ensure the cache has the replacement.
+	certRes, loadErr := cfg.loadCertResourceAnyIssuer(ctx, lockName, cfg.groundTruthStorage())
+	if loadErr == nil && !storedCertMatches(certRes, cert) {
+		_, pairErr := tls.X509KeyPair(certRes.CertificatePEM, certRes.PrivateKeyPEM)
+		_, _, needsRenew := cfg.managedCertNeedsRenewal(certRes, false)
+		if pairErr == nil && !needsRenew {
+			logger.Info("certificate appears to have been replaced already; skipping forced renewal",
+				zap.Strings("identifiers", cert.Names))
+			unlock()
+			return cfg.reloadManagedCertificate(ctx, cert)
+		}
+	}
 
 	// if revoked for key compromise, we can't be sure whether the storage of
 	// the key is still safe; however, we KNOW the old key is not safe, and we
@@ -976,25 +1067,28 @@ func (cfg *Config) forceRenew(ctx context.Context, logger *zap.Logger, cert Cert
 	// new key, so we'll have to do an obtain instead
 	var obtainInsteadOfRenew bool
 	if cert.ocsp != nil && cert.ocsp.RevocationReason == acme.ReasonKeyCompromise {
-		err := cfg.moveCompromisedPrivateKey(ctx, cert, logger)
-		if err != nil {
-			logger.Error("could not remove compromised private key from use",
-				zap.Strings("identifiers", cert.Names),
-				zap.String("issuer_key", cert.issuerKey),
-				zap.Error(err))
+		if loadErr == nil && storedCertMatches(certRes, cert) {
+			err := cfg.moveCompromisedPrivateKey(ctx, cert, logger)
+			if err != nil {
+				logger.Error("could not remove compromised private key from use",
+					zap.Strings("identifiers", cert.Names),
+					zap.String("issuer_key", cert.issuerKey),
+					zap.Error(err))
+			}
 		}
 		obtainInsteadOfRenew = true
 	}
 
 	var err error
 	if obtainInsteadOfRenew {
-		err = cfg.ObtainCertAsync(ctx, renewName)
+		err = cfg.obtainCertWithLock(ctx, cfg.Logger.Named("obtain"), lockName, lockKey, true, false)
 	} else {
 		// notice that we force renewal; otherwise, it might see that the
 		// certificate isn't close to expiring and return, but we really
 		// need a replacement certificate! see issue #4191
-		err = cfg.RenewCertAsync(ctx, renewName, true)
+		err = cfg.renewStoredCertWithLock(ctx, cfg.Logger.Named("renew"), lockName, lockKey, true, true, false, nil)
 	}
+	unlock()
 	if err != nil {
 		if cert.ocsp != nil && cert.ocsp.Status == ocsp.Revoked {
 			// probably better to not serve a revoked certificate at all
@@ -1009,6 +1103,27 @@ func (cfg *Config) forceRenew(ctx context.Context, logger *zap.Logger, cert Cert
 	}
 
 	return cfg.reloadManagedCertificate(ctx, cert)
+}
+
+// storedCertMatches reports whether certRes holds the same certificate chain
+// (or leaf) as cert. If certRes cannot be parsed, it returns true so callers
+// proceed with replacing an unreadable/corrupt stored certificate.
+func storedCertMatches(certRes CertificateResource, cert Certificate) bool {
+	if cert.hash == "" && cert.Leaf == nil {
+		return true
+	}
+	chain, err := parseCertsFromPEMBundle(certRes.CertificatePEM)
+	if err != nil || len(chain) == 0 {
+		return true
+	}
+	if cert.hash != "" {
+		derChain := make([][]byte, len(chain))
+		for i, c := range chain {
+			derChain[i] = c.Raw
+		}
+		return hashCertificateChain(derChain) == cert.hash
+	}
+	return bytes.Equal(chain[0].Raw, cert.Leaf.Raw)
 }
 
 // moveCompromisedPrivateKey moves the private key for cert to a ".compromised" file
