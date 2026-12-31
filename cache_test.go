@@ -17,9 +17,14 @@ package certmagic
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 func TestNewCache(t *testing.T) {
@@ -44,6 +49,65 @@ func TestNewCache(t *testing.T) {
 	}
 	if c.stopChan == nil {
 		t.Error("Expected stopChan to be set, but it was nil")
+	}
+}
+
+func TestSetOptionsAppliesCheckIntervals(t *testing.T) {
+	const never = 1000 * time.Hour
+	for _, tc := range []struct {
+		name     string
+		interval func(*CacheOptions) *time.Duration
+	}{
+		{"renewal", func(o *CacheOptions) *time.Duration { return &o.RenewCheckInterval }},
+		{"OCSP", func(o *CacheOptions) *time.Duration { return &o.OCSPCheckInterval }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var checks atomic.Int32
+				opts := CacheOptions{
+					GetConfigForCert: func(Certificate) (*Config, error) {
+						checks.Add(1)
+						return nil, errors.New("not needed")
+					},
+					RenewCheckInterval: never,
+					OCSPCheckInterval:  never,
+					Logger:             zap.NewNop(),
+				}
+				c := NewCache(opts)
+				defer c.Stop()
+				c.cacheCertificate(Certificate{
+					Certificate: tls.Certificate{Leaf: &x509.Certificate{NotAfter: time.Now().Add(never)}},
+					Names:       []string{"example.com"},
+					managed:     true,
+					hash:        "test",
+				})
+
+				synctest.Wait() // maintenance is running
+
+				*tc.interval(&opts) = 10 * time.Minute
+				c.SetOptions(opts)
+				time.Sleep(time.Hour + time.Second)
+				if actual := checks.Swap(0); actual != 6 {
+					t.Errorf("shorter interval: expected 6 checks, got %d", actual)
+				}
+
+				// setting the same options must not postpone the next check
+				for range 60 {
+					time.Sleep(time.Minute)
+					c.SetOptions(opts)
+				}
+				if actual := checks.Swap(0); actual != 6 {
+					t.Errorf("same interval: expected 6 checks, got %d", actual)
+				}
+
+				*tc.interval(&opts) = never
+				c.SetOptions(opts)
+				time.Sleep(time.Hour)
+				if actual := checks.Load(); actual != 0 {
+					t.Errorf("longer interval: expected no checks, got %d", actual)
+				}
+			})
+		})
 	}
 }
 

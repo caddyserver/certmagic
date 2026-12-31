@@ -74,6 +74,9 @@ type Cache struct {
 	// Manual renewals in progress, keyed by exact subject and protected by mu.
 	renewals map[string]*managedRenewal
 
+	// Signals asset maintenance that the options may have changed
+	optionsSet chan struct{}
+
 	// Close this channel to cancel asset maintenance
 	stopChan chan struct{}
 
@@ -109,6 +112,7 @@ func NewCache(opts CacheOptions) *Cache {
 	c := &Cache{
 		cache:      make(map[string]Certificate),
 		cacheIndex: make(map[string][]string),
+		optionsSet: make(chan struct{}, 1),
 		stopChan:   make(chan struct{}),
 		doneChan:   make(chan struct{}),
 		logger:     opts.Logger,
@@ -126,6 +130,8 @@ func NewCache(opts CacheOptions) *Cache {
 	return c
 }
 
+// SetOptions replaces the options of the cache. If one of the check
+// intervals changes, the next check is one new interval from now.
 func (certCache *Cache) SetOptions(opts CacheOptions) {
 	// assume default options if necessary
 	if opts.OCSPCheckInterval <= 0 {
@@ -148,6 +154,11 @@ func (certCache *Cache) SetOptions(opts CacheOptions) {
 	certCache.optionsMu.Lock()
 	certCache.options = opts
 	certCache.optionsMu.Unlock()
+
+	select {
+	case certCache.optionsSet <- struct{}{}:
+	default: // already signaled
+	}
 }
 
 // Stop stops the maintenance goroutine for
