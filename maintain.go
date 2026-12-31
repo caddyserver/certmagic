@@ -56,10 +56,9 @@ func (certCache *Cache) maintainAssets(panicCount int) {
 		}
 	}()
 
-	certCache.optionsMu.RLock()
-	renewalTicker := time.NewTicker(certCache.options.RenewCheckInterval)
-	ocspTicker := time.NewTicker(certCache.options.OCSPCheckInterval)
-	certCache.optionsMu.RUnlock()
+	renewInterval, ocspInterval := certCache.checkIntervals()
+	renewalTicker := time.NewTicker(renewInterval)
+	ocspTicker := time.NewTicker(ocspInterval)
 
 	log.Info("started background certificate maintenance")
 
@@ -75,6 +74,18 @@ func (certCache *Cache) maintainAssets(panicCount int) {
 			}
 		case <-ocspTicker.C:
 			certCache.updateOCSPStaples(ctx)
+		case <-certCache.optionsSet:
+			// resetting a ticker postpones its next tick, so only do it if necessary;
+			// otherwise, setting options often could prevent maintenance entirely
+			newRenewInterval, newOCSPInterval := certCache.checkIntervals()
+			if newRenewInterval != renewInterval {
+				renewInterval = newRenewInterval
+				renewalTicker.Reset(renewInterval)
+			}
+			if newOCSPInterval != ocspInterval {
+				ocspInterval = newOCSPInterval
+				ocspTicker.Reset(ocspInterval)
+			}
 		case <-certCache.stopChan:
 			renewalTicker.Stop()
 			ocspTicker.Stop()
@@ -83,6 +94,13 @@ func (certCache *Cache) maintainAssets(panicCount int) {
 			return
 		}
 	}
+}
+
+// checkIntervals returns the configured intervals for renewal and OCSP checks.
+func (certCache *Cache) checkIntervals() (renew, ocsp time.Duration) {
+	certCache.optionsMu.RLock()
+	defer certCache.optionsMu.RUnlock()
+	return certCache.options.RenewCheckInterval, certCache.options.OCSPCheckInterval
 }
 
 // RenewManagedCertificates renews managed certificates,
