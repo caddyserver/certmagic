@@ -745,15 +745,15 @@ func robustTryListen(addr string) (net.Listener, error) {
 			// net.FileListener internally duplicates the file descriptor, so we
 			// can unconditionally close the "file" after creating the listener.
 			file := os.NewFile(uintptr(fd), addr)
-			defer file.Close()
 
 			// net.FileListener will return an error if the file descriptor is
 			// not a stream socket, so we don't need to check ourselves. But the
 			// socket could be a Unix socket, so we still need to check for that
 			// and raise an error if so.
 			ln, listenErr = net.FileListener(file)
-			if listenErr == nil {
-				return ln, nil
+			file.Close()
+			if listenErr != nil {
+				continue
 			}
 
 			if ln.Addr().Network() != "tcp" {
