@@ -256,7 +256,9 @@ func (cfg *Config) selectCert(hello *tls.ClientHelloInfo, name string) (Certific
 // choices, it always returns a certificate without error. It chooses the
 // first non-expired certificate that the client supports if possible,
 // otherwise it returns an expired certificate that the client supports,
-// otherwise it just returns the first certificate in the list of choices.
+// otherwise it returns a certificate matching the requested ServerName if
+// there is one, otherwise it just returns the first certificate in the
+// list of choices.
 func DefaultCertificateSelector(hello *tls.ClientHelloInfo, choices []Certificate) (Certificate, error) {
 	if len(choices) == 1 {
 		// Fast path: There's only one choice, so we would always return that one
@@ -270,13 +272,27 @@ func DefaultCertificateSelector(hello *tls.ClientHelloInfo, choices []Certificat
 	// Slow path: There are choices, so we need to check each of them.
 	now := time.Now()
 	best := choices[0]
+	supported := false
 	for _, choice := range choices {
 		if err := hello.SupportsCertificate(&choice.Certificate); err != nil {
 			continue
 		}
+		supported = true
 		best = choice // at least the client supports it...
 		if now.After(choice.Leaf.NotBefore) && now.Before(expiresAt(choice.Leaf)) {
 			return choice, nil // ...and unexpired, great! "Certificate, I choose you!"
+		}
+	}
+	if !supported && hello.ServerName != "" {
+		// No candidate is client-supported, so the handshake will fail
+		// or fall back either way; at least serve the certificate that
+		// matches the requested name instead of an arbitrary one, since
+		// choices order is not meaningful (it can come from map
+		// iteration over the cache).
+		for _, choice := range choices {
+			if choice.Leaf != nil && choice.Leaf.VerifyHostname(hello.ServerName) == nil {
+				return choice, nil
+			}
 		}
 	}
 	return best, nil // all matching certs are expired or incompatible, oh well

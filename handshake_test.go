@@ -15,16 +15,18 @@ package certmagic
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
-  "fmt"
-  "math/big"
+	"fmt"
+	"math/big"
 	"net"
 	"runtime"
 	"strings"
@@ -405,6 +407,72 @@ func TestHandshakeCertificateErrors(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDefaultCertificateSelectorPrefersServerNameWhenNoneSupported(t *testing.T) {
+	makeCert := func(name string, priv crypto.Signer) Certificate {
+		t.Helper()
+		now := time.Now()
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(now.UnixNano()),
+			Subject:               pkix.Name{CommonName: name},
+			DNSNames:              []string{name},
+			NotBefore:             now.Add(-time.Hour),
+			NotAfter:              now.Add(time.Hour),
+			KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			BasicConstraintsValid: true,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, priv.Public(), priv)
+		if err != nil {
+			t.Fatalf("creating certificate for %s: %v", name, err)
+		}
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatalf("parsing certificate for %s: %v", name, err)
+		}
+		return Certificate{
+			Names:       []string{name},
+			Certificate: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv, Leaf: leaf},
+		}
+	}
+
+	p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating P-384 key: %v", err)
+	}
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generating RSA key: %v", err)
+	}
+	matching := makeCert("app.example.net", p384Key)
+	other := makeCert("app.example.org", rsaKey)
+
+	// TLS 1.2 client that supports neither candidate: ECDSA cipher suites
+	// and P-256 only, so the P-384 cert fails the curve check and the RSA
+	// cert fails the cipher suite check.
+	hello := &tls.ClientHelloInfo{
+		ServerName:        "app.example.net",
+		SupportedVersions: []uint16{tls.VersionTLS12},
+		CipherSuites:      []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+		SupportedCurves:   []tls.CurveID{tls.CurveP256},
+		SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+	}
+	for _, choice := range []Certificate{matching, other} {
+		if err := hello.SupportsCertificate(&choice.Certificate); err == nil {
+			t.Fatalf("test setup: %s should not be client-supported", choice.Names[0])
+		}
+	}
+
+	for _, choices := range [][]Certificate{{matching, other}, {other, matching}} {
+		got, err := DefaultCertificateSelector(hello, choices)
+		if err != nil {
+			t.Fatalf("DefaultCertificateSelector: %v", err)
+		}
+		if len(got.Names) != 1 || got.Names[0] != "app.example.net" {
+			t.Errorf("choices %v/%v: got %v, want the ServerName-matching cert", choices[0].Names, choices[1].Names, got.Names)
+		}
 	}
 }
 
