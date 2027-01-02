@@ -466,8 +466,12 @@ func (cfg *Config) manageAll(ctx context.Context, domainNames []string, async bo
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if cfg.OnDemand != nil && cfg.OnDemand.hostAllowlist == nil {
-		cfg.OnDemand.hostAllowlist = make(map[string]struct{})
+	if cfg.OnDemand != nil {
+		cfg.OnDemand.hostAllowlistMu.Lock()
+		defer cfg.OnDemand.hostAllowlistMu.Unlock()
+		if cfg.OnDemand.hostAllowlist == nil {
+			cfg.OnDemand.hostAllowlist = make(map[string]struct{})
+		}
 	}
 
 	for _, domainName := range domainNames {

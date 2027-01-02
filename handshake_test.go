@@ -28,6 +28,7 @@ import (
 	"net"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -405,6 +406,51 @@ func TestHandshakeCertificateErrors(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOnDemandHostAllowlistConcurrentAccess(t *testing.T) {
+	cfg := &Config{OnDemand: &OnDemandConfig{}}
+	ctx := context.Background()
+	if err := cfg.ManageSync(ctx, []string{"seed.example.com"}); err != nil {
+		t.Fatalf("seeding allowlist: %v", err)
+	}
+
+	const workers = 4
+	const iterations = 100
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := range iterations {
+				name := fmt.Sprintf("managed-%d-%d.example.com", worker, i)
+				if err := cfg.ManageSync(ctx, []string{name}); err != nil {
+					t.Errorf("ManageSync(%q): %v", name, err)
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			for range iterations {
+				if err := cfg.checkIfCertShouldBeObtained(ctx, "seed.example.com", true); err != nil {
+					t.Errorf("seed host denied: %v", err)
+				}
+				if err := cfg.checkIfCertShouldBeObtained(ctx, "unknown.example.com", true); !errors.Is(err, ErrCertDenied) {
+					t.Errorf("unknown host: got %v, want ErrCertDenied", err)
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if err := cfg.checkIfCertShouldBeObtained(ctx, "managed-0-0.example.com", true); err != nil {
+		t.Errorf("managed host denied: %v", err)
 	}
 }
 
