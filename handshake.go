@@ -555,10 +555,14 @@ func (cfg *Config) checkIfCertShouldBeObtained(ctx context.Context, name string,
 			}
 			return nil
 		}
-		if len(cfg.OnDemand.hostAllowlist) > 0 {
-			if _, ok := cfg.OnDemand.hostAllowlist[name]; !ok {
-				return fmt.Errorf("%w: certificate for '%s' is not managed", ErrCertDenied, name)
-			}
+		cfg.OnDemand.hostAllowlistMu.RLock()
+		_, allowed := cfg.OnDemand.hostAllowlist[name]
+		if len(cfg.OnDemand.hostAllowlist) == 0 {
+			allowed = true
+		}
+		cfg.OnDemand.hostAllowlistMu.RUnlock()
+		if !allowed {
+			return fmt.Errorf("%w: certificate for '%s' is not managed", ErrCertDenied, name)
 		}
 	}
 	return nil
